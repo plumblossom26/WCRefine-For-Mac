@@ -37,7 +37,9 @@
 
 static NSString *WCRShareRealHome(void) {
     NSString *fixed = NSProcessInfo.processInfo.environment[@"CFFIXED_USER_HOME"];
-    if ([fixed hasPrefix:@"/"]) return fixed;
+    // 沙盒扩展里 CFFIXED_USER_HOME 指向自己的容器 Data 目录；宿主的 Relay 在真实用户目录，
+    // 必须回落到 pw_dir，否则 zip 只写进容器自产自销，宿主永远收不到。
+    if ([fixed hasPrefix:@"/"] && [fixed rangeOfString:@"/Library/Containers/"].location == NSNotFound) return fixed;
     struct passwd *entry = getpwuid(getuid());
     if (entry && entry->pw_dir) {
         NSString *home = [NSString stringWithUTF8String:entry->pw_dir];
