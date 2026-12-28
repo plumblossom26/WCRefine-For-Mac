@@ -9,6 +9,7 @@ static NSString *gWCROtherAppsLastSignature = nil;
 
 static const WCROtherAppSpec kWCROtherAppSpecs[] = {
     {@"codex", @"Codex", @"com.openai.codex", @"ChatGPT"},
+    {@"hermes", @"Hermes", @"com.nousresearch.hermes", @"Hermes"},
     {@"grok-bot", @"Grok Bot", @"com.anysphere.sand", @"Grok Bot"},
     {@"kimi", @"Kimi", @"com.moonshot.kimichat", @"Kimi"},
     {@"amp", @"Amp", @"com.ampcode.amp.macos", @"Amp"},

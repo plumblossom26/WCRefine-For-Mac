@@ -428,8 +428,59 @@ static BOOL WCRShareClaimDelivery(NSString *bundleIdentifier, NSArray<NSURL *> *
     return YES;
 }
 
+/// Hermes 桌面端不接受把 zip 文件粘贴进输入框，改成归档到本机收件箱，把路径文本放进剪贴板，由用户在 Hermes 里按 ⌘V。
+static NSString *const kWCRHermesBundleIdentifier = @"com.nousresearch.hermes";
+static NSString *const kWCRHermesInboxDirectory = @".hermes/inbox/wechat";
+
+static void WCRShareHermesHandOff(NSString *displayName, NSArray<NSURL *> *files) {
+    if (files.count == 0) return;
+    (void)displayName;
+    NSString *home = NSHomeDirectory();
+    NSString *inbox = [home stringByAppendingPathComponent:kWCRHermesInboxDirectory];
+    [[NSFileManager defaultManager] createDirectoryAtPath:inbox
+                              withIntermediateDirectories:YES
+                                               attributes:@{NSFilePosixPermissions : @0755}
+                                                    error:nil];
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *stamp = [formatter stringFromDate:[NSDate date]];
+    NSMutableArray<NSString *> *saved = [NSMutableArray array];
+    for (NSURL *file in files) {
+        NSString *name = file.lastPathComponent.length ? file.lastPathComponent : @"微信聊天记录.zip";
+        NSString *destination = [inbox stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"%@-%@", stamp, name]];
+        NSUInteger suffix = 2;
+        while ([[NSFileManager defaultManager] fileExistsAtPath:destination]) {
+            destination = [inbox stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"%@-%@-%lu", stamp, name, (unsigned long)suffix++]];
+        }
+        NSError *error = nil;
+        if ([[NSFileManager defaultManager] copyItemAtPath:file.path toPath:destination error:&error]) {
+            [saved addObject:destination];
+        } else {
+            WCRShareLog(error.localizedDescription ?: @"hermes inbox copy failed");
+        }
+    }
+    if (saved.count == 0) {
+        WCRShareNotify(@"没能保存转发的聊天记录。");
+        return;
+    }
+    NSString *body = [NSString stringWithFormat:
+        @"[微信转发] 聊天记录已保存到本机：\n%@\n\n请读取这份微信聊天记录。",
+        [saved componentsJoinedByString:@"\n"]];
+    NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+    [pasteboard clearContents];
+    [pasteboard setString:body forType:NSPasteboardTypeString];
+    WCRShareNotify(@"聊天记录已收到，切到 Hermes 按 ⌘V 粘贴后发送。");
+    WCRShareLog([NSString stringWithFormat:@"saved Hermes files=%lu (clipboard, no auto-paste)", (unsigned long)saved.count]);
+}
+
 static void WCRShareHandOff(NSString *bundleIdentifier, NSString *displayName, NSArray<NSURL *> *files) {
     if (files.count == 0) return;
+    if ([bundleIdentifier isEqualToString:kWCRHermesBundleIdentifier]) {
+        WCRShareHermesHandOff(displayName, files);
+        return;
+    }
     NSURL *applicationURL = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bundleIdentifier];
     NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
     [pasteboard clearContents];
