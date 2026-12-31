@@ -1017,6 +1017,11 @@ bool HookedParseRevokeXML(void *message, std::string *xml, void *flag) {
             std::string xmlSnapshot = *xml;
             if (!presetRevoke && !LooksLikeRevokeXML(xmlSnapshot)) return result;
 
+            // 自己的撤回必须放行原始 newMsgID：如果把 newMsgID 清零，微信收到
+            // 服务端同步回来的 revokemsg 时无法与本地已撤回的消息去重，会多插
+            // 一条「你撤回了一条消息」（撤回 2 条变 4 条）。
+            if (built.selfRecall) return result;
+
             const auto *base = reinterpret_cast<const uint8_t *>(message);
             auto *newMsgID = reinterpret_cast<uint64_t *>(const_cast<uint8_t *>(
                 base + gProfile.revokeNewMsgIdOffset));
@@ -1024,6 +1029,11 @@ bool HookedParseRevokeXML(void *message, std::string *xml, void *flag) {
                 base + gProfile.revokeReplaceMsgOffset));
             if (!IsAddressRangeReadable(newMsgID, sizeof(*newMsgID)) ||
                 !IsAddressRangeReadable(replaceMsg, sizeof(*replaceMsg))) {
+                return result;
+            }
+
+            if (!presetOurs && !LooksLikeOurTip(xmlSnapshot) &&
+                !LooksLikeOurTip(*replaceMsg) && IsSelfRecall(*replaceMsg)) {
                 return result;
             }
 
@@ -1036,8 +1046,6 @@ bool HookedParseRevokeXML(void *message, std::string *xml, void *flag) {
                 std::string xmlNewMsgID = TagValue(xmlSnapshot, "newmsgid");
                 if (!xmlNewMsgID.empty()) id = strtoull(xmlNewMsgID.c_str(), nullptr, 10);
             }
-
-            if (built.selfRecall) return result;
 
             // 二次解析：提示文本已经在 XML 里。只把文案补回三份展示串。
             // 不改这个对象的 +0x100/+0x114：那是聊天消息的时间，解析参数在 +0x288

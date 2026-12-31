@@ -234,6 +234,22 @@ BOOL WCRInstallEnhancedCopy(NSURL *sourceApp,
                                              error);
 }
 
+static BOOL WCRIsAppRunningAtPath(NSString *appPath) {
+    if (appPath.length == 0) return NO;
+    NSString *target = [NSURL fileURLWithPath:appPath]
+        .URLByResolvingSymlinksInPath.URLByStandardizingPath.path;
+    if (target.length == 0) return NO;
+    for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+        if (app.terminated) continue;
+        NSString *runningPath = app.bundleURL
+            .URLByResolvingSymlinksInPath.URLByStandardizingPath.path;
+        if (runningPath.length > 0 && [runningPath isEqualToString:target]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 BOOL WCRInstallEnhancedCopyWithOptions(NSURL *sourceApp,
                                        NSURL *destinationApp,
                                        NSString *dylibPath,
@@ -265,9 +281,18 @@ BOOL WCRInstallEnhancedCopyWithOptions(NSURL *sourceApp,
         if (error) *error = WCRInstallError([NSString stringWithFormat:@"找不到插件: %@", dylibPath]);
         return NO;
     }
-    if ([fileManager fileExistsAtPath:destinationPath] && !replaceExisting) {
-        if (error) *error = WCRInstallError([NSString stringWithFormat:@"目标已存在: %@", destinationPath]);
-        return NO;
+    if ([fileManager fileExistsAtPath:destinationPath]) {
+        if (!replaceExisting) {
+            if (error) *error = WCRInstallError([NSString stringWithFormat:@"目标已存在: %@", destinationPath]);
+            return NO;
+        }
+        if (WCRIsAppRunningAtPath(destinationPath)) {
+            if (error) {
+                *error = WCRInstallError(
+                    @"目标副本正在运行中，请先完全退出后再覆盖安装（运行中覆盖会导致公众号和小程序白屏）。");
+            }
+            return NO;
+        }
     }
 
     WCRAppInspection inspection{};

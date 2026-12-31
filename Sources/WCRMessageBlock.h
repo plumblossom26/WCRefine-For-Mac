@@ -8,6 +8,8 @@ FOUNDATION_EXPORT NSString *const kWCRMessageBlockEnabledDefaultsKey;
 FOUNDATION_EXPORT NSString *const kWCRMessageBlockSessionsDefaultsKey;
 FOUNDATION_EXPORT NSString *const kWCRMessageBlockTypesDefaultsKey;
 FOUNDATION_EXPORT NSString *const kWCRMessageBlockSessionTypesDefaultsKey;
+FOUNDATION_EXPORT NSString *const kWCRMessageBlockGroupMembersDefaultsKey;
+FOUNDATION_EXPORT NSString *const kWCRMessageBlockAllGroupsKey;
 FOUNDATION_EXPORT NSString *const kWCRMessageBlockShowTipDefaultsKey;
 
 FOUNDATION_EXPORT NSString *const kWCRMessageBlockTypeText;
@@ -48,6 +50,23 @@ BOOL WCRMessageBlockSetSessionBlocked(NSString *session, BOOL blocked);
 BOOL WCRMessageBlockReplaceSessions(NSArray<NSString *> * _Nullable sessions);
 void WCRMessageBlockClearSessions(void);
 
+/// 按群屏蔽指定成员（常用于屏蔽群内非好友）：groupID -> 成员 wxid 列表（去重保序）。
+/// groupID 为 kWCRMessageBlockAllGroupsKey（@"*"）时表示全局屏蔽（所有群聊 + 私聊）。
+NSDictionary<NSString *, NSArray<NSString *> *> *WCRMessageBlockGroupMembersMap(void);
+NSArray<NSString *> *WCRMessageBlockGroupMembersForGroup(NSString * _Nullable groupID);
+BOOL WCRMessageBlockIsGroupMemberBlocked(NSString * _Nullable groupID,
+                                         NSString * _Nullable memberWXID);
+BOOL WCRMessageBlockIsGlobalMemberBlocked(NSString * _Nullable memberWXID);
+/// 返回 NO 表示群 ID / 成员 wxid 无效，或总规则数达到 256 上限。
+BOOL WCRMessageBlockSetGroupMemberBlocked(NSString *groupID,
+                                          NSString *memberWXID,
+                                          BOOL blocked);
+/// 替换指定群的屏蔽成员名单。members 为空时移除该群的成员屏蔽规则。
+BOOL WCRMessageBlockReplaceGroupMembersForGroup(NSString *groupID,
+                                                NSArray<NSString *> * _Nullable members);
+void WCRMessageBlockClearGroupMembers(void);
+NSUInteger WCRMessageBlockGroupMemberRuleCount(void);
+
 /// 与手机版相同的类型顺序。未保存任何类型时表示全部类型。
 NSArray<NSString *> *WCRMessageBlockAllTypeKeys(void);
 NSString *WCRMessageBlockTitleForTypeKey(NSString * _Nullable typeKey);
@@ -83,6 +102,10 @@ NSString * _Nullable WCRMessageBlockResolveSession(NSString * _Nullable fromUser
 /// 从最近会话和已经见过的联系人里多选要屏蔽的人或群，也可以手填用户名。
 /// 不读取微信数据库。
 void WCRMessageBlockPresentPicker(void);
+
+/// 打开「屏蔽群内成员」配置窗口：选择群聊，支持手填对方 wxid 或从最近发言/资料页勾选。
+void WCRMessageBlockPresentGroupMemberPicker(void);
+void WCRMessageBlockPresentGroupMemberPickerForGroup(NSString * _Nullable groupID);
 
 /// 过滤桩只读已经解析好的消息。屏蔽提示改的是解析前的源记录，不改半成品消息。
 #ifdef __cplusplus

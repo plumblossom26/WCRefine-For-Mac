@@ -17,12 +17,14 @@
 #import "WCRImageToEmoticon.h"
 #import "WCRMessageDecrypt.h"
 #import "WCRCommentRepeat.h"
+#import "WCRMomentsAdBlock.h"
 #import "WCRMessageBlock.h"
 #import "WCRMessageCapture.h"
 #import "WCRAutoReceive.h"
 #import "WCRRedPacketGroupFilter.h"
 #import "WCRTransferGroupFilter.h"
 #import "WCRGroupLeaveMonitor.h"
+#import "WCRGroupLeaveMemberHook.h"
 #import "WCRScreenCapture.h"
 #import "WCRWindowObserverGuard.h"
 #import "WCRAutoUpdate.h"
@@ -40,7 +42,9 @@
 #import "WCRPrivateFriendStore.h"
 #import "WCRPrivateFriendImporter.h"
 #import "WCRPrivateFriendHooks.h"
+#import "WCRGroupName.h"
 #import "WCRPrivateFriendUI.h"
+#import "WCRProfileWXID.h"
 
 #include <cstring>
 #include <cstdlib>
@@ -64,6 +68,8 @@ static NSString *const kWCRDefaultsKeyAutoMergeEnabled = @"WCRefineMacAutoMergeE
 static NSString *const kWCRDefaultsKeyIDSearchEnabled = @"WCRefineMacIDSearchEnabled";
 static NSString *const kWCRDefaultsKeyMessageNoFoldEnabled = @"WCRefineMacMessageNoFoldEnabled";
 static NSString *const kWCRDefaultsKeyCommentRepeatEnabled = @"WCRefineMacCommentRepeatEnabled";
+static NSString *const kWCRDefaultsKeyDisableMomentsAdsEnabled = @"WCRefineMacDisableMomentsAdsEnabled";
+static NSString *const kWCRDefaultsKeyMomentsKeywordBlockEnabled = @"WCRefineMacMomentsKeywordBlockEnabled";
 static NSString *const kWCRDefaultsKeyAvatarRoundEnabled = @"WCRefineMacAvatarRoundEnabled";
 static NSString *const kWCRDefaultsKeyGroupLeaveEnabled = @"WCRefineMacGroupLeaveEnabled";
 static NSString *const kWCRDefaultsKeyScreenCaptureBypassEnabled = @"WCRefineMacScreenCaptureBypassEnabled";
@@ -185,7 +191,12 @@ static NSString *WCRRecallNotifyTargetLabel(void) {
 @property(nonatomic, strong) NSMenuItem *autoMergeItem;
 @property(nonatomic, strong) NSMenuItem *idSearchItem;
 @property(nonatomic, strong) NSMenuItem *messageFoldItem;
+@property(nonatomic, strong) NSMenu *momentsMenu;
+@property(nonatomic, strong) NSMenuItem *momentsParentItem;
 @property(nonatomic, strong) NSMenuItem *commentRepeatItem;
+@property(nonatomic, strong) NSMenuItem *momentsAdBlockItem;
+@property(nonatomic, strong) NSMenuItem *momentsKeywordBlockItem;
+@property(nonatomic, strong) NSMenuItem *momentsKeywordEditItem;
 @property(nonatomic, strong) NSMenuItem *redPacketParentItem;
 @property(nonatomic, strong) NSMenuItem *redPacketPrivateItem;
 @property(nonatomic, strong) NSMenuItem *redPacketGroupItem;
@@ -215,6 +226,7 @@ static NSString *WCRRecallNotifyTargetLabel(void) {
 @property(nonatomic, strong) NSMenuItem *messageBlockItem;
 @property(nonatomic, strong) NSMenuItem *messageBlockParentItem;
 @property(nonatomic, strong) NSMenuItem *messageBlockPickerItem;
+@property(nonatomic, strong) NSMenuItem *messageBlockGroupMemberPickerItem;
 @property(nonatomic, strong) NSMenuItem *messageBlockCurrentItem;
 @property(nonatomic, strong) NSMenu *messageBlockManageMenu;
 @property(nonatomic, strong) NSMenuItem *messageBlockTypeParentItem;
@@ -250,6 +262,7 @@ static NSString *WCRRecallNotifyTargetLabel(void) {
 @property(nonatomic, strong) NSMenuItem *multiOpenItem;
 @property(nonatomic, strong) NSMenu *multiOpenMenu;
 @property(nonatomic, strong) NSMenuItem *originalIDToggleItem;
+@property(nonatomic, strong) NSMenuItem *profileStrangerWXIDItem;
 @property(nonatomic, strong) NSMenuItem *originalIDParentItem;
 @property(nonatomic, strong) NSMenuItem *petSizeItem;
 @property(nonatomic, strong) NSSlider *petSizeSlider;
@@ -297,6 +310,10 @@ static NSString *WCRRecallNotifyTargetLabel(void) {
 - (BOOL)syncMessageFold:(NSError **)error;
 /// 朋友圈评论复读跟随偏好安装评论菜单 Hook。关闭时卸掉。
 - (BOOL)syncCommentRepeat:(NSError **)error;
+/// 禁用朋友圈广告跟随偏好安装朋友圈时间线过滤 Hook。关闭时在无其他依赖后卸掉。
+- (BOOL)syncMomentsAdBlock:(NSError **)error;
+/// 朋友圈关键词屏蔽跟随偏好安装朋友圈时间线过滤 Hook。关闭时在无其他依赖后卸掉。
+- (BOOL)syncMomentsKeywordBlock:(NSError **)error;
 /// 消息屏蔽跟随偏好安装新消息过滤 Hook。关闭时恢复微信原生行为。
 - (BOOL)syncMessageBlock:(NSError **)error;
 - (BOOL)syncPrivateFriend:(NSError **)error;
@@ -878,6 +895,16 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
     return stored ? [stored boolValue] : NO;
 }
 
+- (BOOL)momentsAdBlockEnabled {
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:kWCRDefaultsKeyDisableMomentsAdsEnabled];
+    return stored ? [stored boolValue] : NO;
+}
+
+- (BOOL)momentsKeywordBlockEnabled {
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:kWCRDefaultsKeyMomentsKeywordBlockEnabled];
+    return stored ? [stored boolValue] : NO;
+}
+
 - (BOOL)messageBlockEnabled {
     return WCRMessageBlockEnabled();
 }
@@ -977,6 +1004,14 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kWCRDefaultsKeyCommentRepeatEnabled];
 }
 
+- (void)setMomentsAdBlockEnabled:(BOOL)enabled {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kWCRDefaultsKeyDisableMomentsAdsEnabled];
+}
+
+- (void)setMomentsKeywordBlockEnabled:(BOOL)enabled {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kWCRDefaultsKeyMomentsKeywordBlockEnabled];
+}
+
 - (void)setMessageBlockEnabled:(BOOL)enabled {
     WCRMessageBlockSetEnabled(enabled);
 }
@@ -1057,6 +1092,16 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
 - (BOOL)currentProfileSupportsCommentRepeat {
     NSError *error = nil;
     return WCRCommentRepeatSupportsProfile(WCRCurrentProcessProfile(&error));
+}
+
+- (BOOL)currentProfileSupportsMomentsAdBlock {
+    NSError *error = nil;
+    return WCRMomentsAdBlockSupportsProfile(WCRCurrentProcessProfile(&error));
+}
+
+- (BOOL)currentProfileSupportsMomentsKeywordBlock {
+    NSError *error = nil;
+    return WCRMomentsKeywordBlockSupportsProfile(WCRCurrentProcessProfile(&error));
 }
 
 - (BOOL)currentProfileSupportsMessageBlock {
@@ -1173,6 +1218,30 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
         }
     }
     WCRMessageCaptureSetPreCaptureActive(captureNeeded && captureReady);
+
+    // 普通微信群别人主动退群时服务端不下发 10000/10002，需依赖群成员差量钩子。
+    // 未登记或序言不匹配的构建静默跳过，保留基于消息收口的退群监控。
+    if (!groupLeaveActive) {
+        NSError *memberError = nil;
+        if (!WCRGroupLeaveMemberHookUninstall(&memberError)) {
+            os_log_error(WCRLog(), "group-leave member hook uninstall failed: %{public}@",
+                         memberError.localizedDescription ?: @"unknown");
+        }
+    } else if (profile && WCRGroupLeaveMemberHookSupportsProfile(profile) &&
+               !WCRGroupLeaveMemberHookIsInstalled()) {
+        NSError *memberError = nil;
+        if (!WCRGroupLeaveMemberHookInstall(profile, &memberError)) {
+            NSString *message = memberError.localizedDescription ?: @"";
+            if ([message containsString:@"尚未加载"]) {
+                if (error && !*error) *error = memberError;
+                captureReady = NO;
+            } else {
+                os_log_error(WCRLog(), "group-leave member hook skipped: %{public}@", message);
+            }
+        } else {
+            os_log_info(WCRLog(), "group-leave member hook installed");
+        }
+    }
 
     // 当前窗口置顶：270135 的 OnSelectedSession。原始 ID、消息屏蔽以及群聊
     // 自动收款范围选择都需要知道当前会话；全部关闭后才允许卸掉。
@@ -1526,6 +1595,55 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
     return WCRCommentRepeatInstall(profile, error);
 }
 
+/// 禁用朋友圈广告打开时安装朋友圈时间线过滤 Hook；关闭时仅在私密好友未占用时卸掉底层 Hook。
+/// 启动早期 wechat.dylib 还没映射时保留偏好，由启动重试补装。
+- (BOOL)syncMomentsAdBlock:(NSError **)error {
+    if (![self momentsAdBlockEnabled]) {
+        return WCRMomentsAdBlockUninstall(error);
+    }
+    if (WCRMomentsAdBlockIsInstalled()) return YES;
+    NSError *profileError = nil;
+    const WCRPatchProfile *profile = WCRCurrentProcessProfile(&profileError);
+    if (!profile) {
+        if (error) *error = profileError;
+        return NO;
+    }
+    return WCRMomentsAdBlockInstall(profile, error);
+}
+
+/// 朋友圈关键词屏蔽打开时安装朋友圈时间线过滤 Hook；关闭时仅在无其他依赖时卸掉底层 Hook。
+/// 启动早期 wechat.dylib 还没映射时保留偏好，由启动重试补装。
+- (BOOL)syncMomentsKeywordBlock:(NSError **)error {
+    if (![self momentsKeywordBlockEnabled]) {
+        return WCRMomentsKeywordBlockUninstall(error);
+    }
+    if (WCRMomentsKeywordBlockIsInstalled()) return YES;
+    NSError *profileError = nil;
+    const WCRPatchProfile *profile = WCRCurrentProcessProfile(&profileError);
+    if (!profile) {
+        if (error) *error = profileError;
+        return NO;
+    }
+    return WCRMomentsKeywordBlockInstall(profile, error);
+}
+
+- (BOOL)syncProfileStrangerWXID:(NSError **)error {
+    if (!WCRProfileWXIDEnabled()) {
+        return WCRProfileWXIDUninstall(error);
+    }
+    if (!WCRProfileWXIDIsInstalled()) {
+        NSError *profileError = nil;
+        const WCRPatchProfile *profile = WCRCurrentProcessProfile(&profileError);
+        if (!profile) {
+            if (error) *error = profileError;
+            return NO;
+        }
+        if (!WCRProfileWXIDSupportsProfile(profile)) return YES;
+        return WCRProfileWXIDInstall(profile, error);
+    }
+    return YES;
+}
+
 /// 消息屏蔽打开时安装新消息过滤 Hook；关闭时恢复微信原生行为。
 /// 同时让会话切换钩子可用，菜单才能知道“当前会话”是哪一个。
 - (BOOL)syncMessageBlock:(NSError **)error {
@@ -1840,6 +1958,9 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
     self.originalIDToggleItem = [self persistentMenuItemWithTitle:@"原始账号查询"
                                                            action:@selector(toggleOriginalID:)
                                                              menu:originalIDMenu];
+    self.profileStrangerWXIDItem = [self persistentMenuItemWithTitle:@"资料页显示非好友 wxid"
+                                                              action:@selector(toggleProfileStrangerWXID:)
+                                                                menu:originalIDMenu];
     [originalIDMenu addItem:[NSMenuItem separatorItem]];
 
     // 这一行本身就是滑杆，打开子菜单就能拖。不要再做成点开弹窗的标题。
@@ -2052,9 +2173,32 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
     self.messageFoldItem = [self persistentMenuItemWithTitle:@"禁用消息折叠"
                                                       action:@selector(toggleMessageFold:)
                                                         menu:submenu];
+    // 朋友圈类功能集中入口：友圈评论复读、禁用朋友圈广告、关键词屏蔽。
+    NSMenu *momentsMenu = [[NSMenu alloc] initWithTitle:@"朋友圈类功能"];
+    momentsMenu.delegate = self;
+    momentsMenu.autoenablesItems = NO;
+    self.momentsMenu = momentsMenu;
     self.commentRepeatItem = [self persistentMenuItemWithTitle:@"友圈评论复读"
                                                         action:@selector(toggleCommentRepeat:)
-                                                          menu:submenu];
+                                                          menu:momentsMenu];
+    self.momentsAdBlockItem = [self persistentMenuItemWithTitle:@"禁用朋友圈广告"
+                                                         action:@selector(toggleMomentsAdBlock:)
+                                                           menu:momentsMenu];
+    [momentsMenu addItem:[NSMenuItem separatorItem]];
+    self.momentsKeywordBlockItem = [self persistentMenuItemWithTitle:@"关键词屏蔽"
+                                                              action:@selector(toggleMomentsKeywordBlock:)
+                                                                menu:momentsMenu];
+    self.momentsKeywordEditItem = [[NSMenuItem alloc] initWithTitle:@"设置屏蔽关键词…"
+                                                             action:@selector(editMomentsKeywords:)
+                                                      keyEquivalent:@""];
+    self.momentsKeywordEditItem.target = self;
+    [momentsMenu addItem:self.momentsKeywordEditItem];
+    NSMenuItem *momentsParent = [[NSMenuItem alloc] initWithTitle:@"朋友圈类功能"
+                                                           action:nil
+                                                    keyEquivalent:@""];
+    self.momentsParentItem = momentsParent;
+    momentsParent.submenu = momentsMenu;
+    [submenu addItem:momentsParent];
 
     NSMenu *packetMenu = [[NSMenu alloc] initWithTitle:@"自动领取红包"];
     packetMenu.delegate = self;
@@ -2189,6 +2333,11 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
                                                        keyEquivalent:@""];
     self.messageBlockPickerItem.target = self;
     [messageBlockMenu addItem:self.messageBlockPickerItem];
+    self.messageBlockGroupMemberPickerItem = [[NSMenuItem alloc] initWithTitle:@"屏蔽群内成员…"
+                                                                        action:@selector(presentMessageBlockGroupMemberPicker:)
+                                                                 keyEquivalent:@""];
+    self.messageBlockGroupMemberPickerItem.target = self;
+    [messageBlockMenu addItem:self.messageBlockGroupMemberPickerItem];
     self.messageBlockCurrentItem = [self persistentMenuItemWithTitle:@"屏蔽当前会话"
                                                               action:@selector(toggleCurrentSessionMessageBlock:)
                                                                 menu:messageBlockMenu];
@@ -2541,8 +2690,10 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
 
     if (menu == self.messageBlockManageMenu) {
         NSArray<NSString *> *sessions = WCRMessageBlockSessions();
-        if (sessions.count == 0) {
-            NSMenuItem *empty = [[NSMenuItem alloc] initWithTitle:@"暂无已屏蔽会话"
+        NSDictionary<NSString *, NSArray<NSString *> *> *groupMembers =
+            WCRMessageBlockGroupMembersMap();
+        if (sessions.count == 0 && groupMembers.count == 0) {
+            NSMenuItem *empty = [[NSMenuItem alloc] initWithTitle:@"暂无已屏蔽会话或群成员"
                                                            action:nil
                                                     keyEquivalent:@""];
             empty.enabled = NO;
@@ -2587,15 +2738,78 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
                     : [NSString stringWithFormat:@"%@\n跟随全局类型", session];
                 [menu addItem:parent];
             }
+            if (groupMembers.count > 0) {
+                if (sessions.count > 0) {
+                    NSMenuItem *sep = [NSMenuItem separatorItem];
+                    sep.tag = kWCRDynamicItemTag;
+                    [menu addItem:sep];
+                }
+                NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:@"群内屏蔽成员"
+                                                                action:nil
+                                                         keyEquivalent:@""];
+                header.enabled = NO;
+                header.tag = kWCRDynamicItemTag;
+                [menu addItem:header];
+                NSArray<NSString *> *sortedGroups = [groupMembers.allKeys
+                    sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+                for (NSString *groupID in sortedGroups) {
+                    BOOL isGlobal = [groupID isEqualToString:kWCRMessageBlockAllGroupsKey];
+                    NSString *groupName = isGlobal ? @"全局屏蔽" : WCRContactNameDisplay(groupID);
+                    if (groupName.length == 0) groupName = groupID;
+                    for (NSString *wxid in groupMembers[groupID]) {
+                        NSString *memberName = WCRContactShowNameLive(wxid);
+                        if (memberName.length == 0) memberName = WCRContactNameDisplay(wxid);
+                        if (memberName.length == 0) memberName = wxid;
+                        NSString *rowTitle = [NSString stringWithFormat:@"%@ · %@", groupName, memberName];
+                        NSMenu *memberMenu = [[NSMenu alloc] initWithTitle:rowTitle];
+                        memberMenu.autoenablesItems = NO;
+                        NSMenuItem *unblockMember = [[NSMenuItem alloc]
+                            initWithTitle:isGlobal ? @"取消全局屏蔽" : @"取消屏蔽该成员"
+                                   action:@selector(unblockMessageBlockGroupMember:)
+                            keyEquivalent:@""];
+                        unblockMember.target = self;
+                        unblockMember.representedObject = @{@"group": groupID, @"member": wxid};
+                        unblockMember.tag = kWCRDynamicItemTag;
+                        [memberMenu addItem:unblockMember];
+                        NSMenuItem *editGroup = [[NSMenuItem alloc]
+                            initWithTitle:isGlobal ? @"管理全局屏蔽…" : @"管理该群屏蔽成员…"
+                                   action:@selector(editMessageBlockGroupMembers:)
+                            keyEquivalent:@""];
+                        editGroup.target = self;
+                        editGroup.representedObject = groupID;
+                        editGroup.tag = kWCRDynamicItemTag;
+                        [memberMenu addItem:editGroup];
+                        NSMenuItem *rowItem = [[NSMenuItem alloc] initWithTitle:rowTitle
+                                                                         action:nil
+                                                                  keyEquivalent:@""];
+                        rowItem.submenu = memberMenu;
+                        rowItem.toolTip = isGlobal
+                            ? [NSString stringWithFormat:@"全局屏蔽（所有群和私聊）\n成员：%@", wxid]
+                            : [NSString stringWithFormat:@"群：%@\n成员：%@", groupID, wxid];
+                        rowItem.tag = kWCRDynamicItemTag;
+                        [menu addItem:rowItem];
+                    }
+                }
+            }
             NSMenuItem *separator = [NSMenuItem separatorItem];
             separator.tag = kWCRDynamicItemTag;
             [menu addItem:separator];
-            NSMenuItem *clear = [[NSMenuItem alloc] initWithTitle:@"清空屏蔽列表"
-                                                           action:@selector(clearMessageBlockSessions:)
-                                                    keyEquivalent:@""];
-            clear.target = self;
-            clear.tag = kWCRDynamicItemTag;
-            [menu addItem:clear];
+            if (sessions.count > 0) {
+                NSMenuItem *clear = [[NSMenuItem alloc] initWithTitle:@"清空已屏蔽会话"
+                                                               action:@selector(clearMessageBlockSessions:)
+                                                        keyEquivalent:@""];
+                clear.target = self;
+                clear.tag = kWCRDynamicItemTag;
+                [menu addItem:clear];
+            }
+            if (groupMembers.count > 0) {
+                NSMenuItem *clearMembers = [[NSMenuItem alloc] initWithTitle:@"清空群成员屏蔽"
+                                                                      action:@selector(clearMessageBlockGroupMembers:)
+                                                               keyEquivalent:@""];
+                clearMembers.target = self;
+                clearMembers.tag = kWCRDynamicItemTag;
+                [menu addItem:clearMembers];
+            }
         }
         [self attachAlignedRowsInMenu:menu];
         [self refreshState];
@@ -3272,9 +3486,41 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
         ? @"长消息显示全文，不再收成开头几个字和「…更多」。重新进入会话后生效。"
         : @"当前微信版本还不支持禁用消息折叠";
     BOOL supportsCommentRepeat = [self currentProfileSupportsCommentRepeat];
-    self.commentRepeatItem.state = (supportsCommentRepeat && [self commentRepeatEnabled])
+    BOOL commentRepeatActive = supportsCommentRepeat && [self commentRepeatEnabled];
+    self.commentRepeatItem.state = commentRepeatActive
         ? NSControlStateValueOn : NSControlStateValueOff;
     self.commentRepeatItem.enabled = supportsCommentRepeat;
+
+    BOOL supportsMomentsAdBlock = [self currentProfileSupportsMomentsAdBlock];
+    BOOL momentsAdBlockOn = [self momentsAdBlockEnabled];
+    BOOL momentsAdBlockActive = supportsMomentsAdBlock && momentsAdBlockOn;
+    self.momentsAdBlockItem.state = momentsAdBlockActive
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.momentsAdBlockItem.enabled = supportsMomentsAdBlock || momentsAdBlockOn;
+    self.momentsAdBlockItem.toolTip = supportsMomentsAdBlock
+        ? @"过滤朋友圈时间线中的广告动态，不修改微信本地数据库；开启或关闭后重新进入或刷新朋友圈生效。"
+        : @"当前微信版本暂不支持禁用朋友圈广告";
+
+    BOOL supportsMomentsKeyword = [self currentProfileSupportsMomentsKeywordBlock];
+    BOOL momentsKeywordOn = [self momentsKeywordBlockEnabled];
+    BOOL momentsKeywordActive = supportsMomentsKeyword && momentsKeywordOn;
+    NSUInteger momentsKeywordCount = WCRMomentsKeywordList().count;
+    self.momentsKeywordBlockItem.state = momentsKeywordActive
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.momentsKeywordBlockItem.enabled = supportsMomentsKeyword || momentsKeywordOn;
+    self.momentsKeywordBlockItem.toolTip = supportsMomentsKeyword
+        ? @"隐藏命中指定关键词的朋友圈动态（匹配正文及转发链接/公众号文章标题与摘要，不区分大小写），不修改微信本地数据库；开启或修改后重新进入或刷新朋友圈生效。"
+        : @"当前微信版本暂不支持朋友圈关键词屏蔽";
+    self.momentsKeywordEditItem.title = momentsKeywordCount > 0
+        ? [NSString stringWithFormat:@"设置屏蔽关键词（%lu 个）…", (unsigned long)momentsKeywordCount]
+        : @"设置屏蔽关键词…";
+    self.momentsKeywordEditItem.enabled = supportsMomentsKeyword || momentsKeywordOn || momentsKeywordCount > 0;
+
+    self.momentsParentItem.state = (commentRepeatActive || momentsAdBlockActive || momentsKeywordActive)
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.momentsParentItem.enabled = supportsCommentRepeat || supportsMomentsAdBlock || momentsAdBlockOn ||
+                                     supportsMomentsKeyword || momentsKeywordOn;
+    self.momentsParentItem.toolTip = @"友圈评论复读、禁用朋友圈广告、关键词屏蔽";
 
     BOOL receiveSupported = WCRAutoReceiveSupportsProfile(statusProfile);
     BOOL privatePackets = receiveSupported && WCRAutoReceiveEnabledForKey(kWCRRedPacketPrivateKey);
@@ -3414,6 +3660,11 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
     self.messageBlockPickerItem.toolTip = blockedCount == 0
         ? @"从最近会话里勾选联系人或群，也可以手填用户名"
         : [NSString stringWithFormat:@"已屏蔽 %lu 个会话", (unsigned long)blockedCount];
+    self.messageBlockGroupMemberPickerItem.enabled = supportsMessageBlock;
+    NSUInteger blockedGroupMemberCount = WCRMessageBlockGroupMemberRuleCount();
+    self.messageBlockGroupMemberPickerItem.toolTip = blockedGroupMemberCount == 0
+        ? @"指定屏蔽某个群内的非好友或成员，支持输入对方 wxid"
+        : [NSString stringWithFormat:@"已配置 %lu 条群成员屏蔽规则", (unsigned long)blockedGroupMemberCount];
     BOOL allMessageTypes = WCRMessageBlockSelectedTypes().count == 0;
     self.messageBlockAllTypesItem.state = allMessageTypes
         ? NSControlStateValueOn : NSControlStateValueOff;
@@ -3537,6 +3788,13 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
     self.originalIDToggleItem.state = (supportsOriginalID && [self originalIDEnabled])
         ? NSControlStateValueOn : NSControlStateValueOff;
     self.originalIDToggleItem.enabled = supportsOriginalID;
+    BOOL supportsProfileWXID = WCRProfileWXIDSupportsProfile(WCRCurrentProcessProfile(nil));
+    self.profileStrangerWXIDItem.state = (supportsProfileWXID && WCRProfileWXIDEnabled())
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.profileStrangerWXIDItem.enabled = supportsProfileWXID;
+    self.profileStrangerWXIDItem.toolTip = supportsProfileWXID
+        ? @"打开非好友资料页时在「微信号」行展示对方 wxid，可直接选中复制"
+        : @"当前微信构建尚未适配资料页非好友 wxid 显示";
     self.originalIDParentItem.state = self.originalIDToggleItem.state;
     self.petSizeItem.enabled = supportsOriginalID;
     if (self.petSizeSlider) {
@@ -4212,6 +4470,88 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
     os_log_info(WCRLog(), "comment repeat changed enabled=%{public}d", enable ? 1 : 0);
 }
 
+- (void)toggleMomentsAdBlock:(NSMenuItem *)sender {
+    BOOL enable = !WCRMenuItemChecked(sender);
+    [self setMomentsAdBlockEnabled:enable];
+    NSError *error = nil;
+    BOOL ok = [self syncMomentsAdBlock:&error];
+    if (!ok) {
+        NSString *message = error.localizedDescription ?: @"";
+        BOOL pending = [message containsString:@"尚未加载"];
+        if (enable && !pending) {
+            [self setMomentsAdBlockEnabled:NO];
+            [self syncMomentsAdBlock:nil];
+            [self showFailureTitle:@"无法开启禁用朋友圈广告" error:error];
+        } else if (!enable) {
+            [self setMomentsAdBlockEnabled:YES];
+            [self showFailureTitle:@"无法关闭禁用朋友圈广告" error:error];
+        }
+    }
+    [self refreshState];
+    os_log_info(WCRLog(), "moments ad block changed enabled=%{public}d", enable ? 1 : 0);
+}
+
+- (void)toggleMomentsKeywordBlock:(NSMenuItem *)sender {
+    BOOL enable = !WCRMenuItemChecked(sender);
+    [self setMomentsKeywordBlockEnabled:enable];
+    NSError *error = nil;
+    BOOL ok = [self syncMomentsKeywordBlock:&error];
+    if (!ok) {
+        NSString *message = error.localizedDescription ?: @"";
+        BOOL pending = [message containsString:@"尚未加载"];
+        if (enable && !pending) {
+            [self setMomentsKeywordBlockEnabled:NO];
+            [self syncMomentsKeywordBlock:nil];
+            [self showFailureTitle:@"无法开启朋友圈关键词屏蔽" error:error];
+        } else if (!enable) {
+            [self setMomentsKeywordBlockEnabled:YES];
+            [self showFailureTitle:@"无法关闭朋友圈关键词屏蔽" error:error];
+        }
+    } else if (enable && WCRMomentsKeywordList().count == 0) {
+        [self editMomentsKeywords:nil];
+    }
+    [self refreshState];
+    os_log_info(WCRLog(), "moments keyword block changed enabled=%{public}d", enable ? 1 : 0);
+}
+
+- (void)editMomentsKeywords:(NSMenuItem *)sender {
+    (void)sender;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = @"设置朋友圈屏蔽关键词";
+    alert.informativeText = @"命中任意关键词的朋友圈动态将被隐藏（匹配正文及转发链接/公众号文章标题与摘要，不区分大小写）。\n每行一个或用逗号分隔；修改后重新进入或刷新朋友圈生效。";
+    [alert addButtonWithTitle:@"保存"];
+    [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:@"清空"];
+
+    NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 380, 140)];
+    scrollView.hasVerticalScroller = YES;
+    scrollView.borderType = NSBezelBorder;
+    NSTextView *textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 364, 140)];
+    textView.font = [NSFont systemFontOfSize:13];
+    textView.automaticQuoteSubstitutionEnabled = NO;
+    textView.automaticDashSubstitutionEnabled = NO;
+    textView.automaticTextReplacementEnabled = NO;
+    textView.richText = NO;
+    NSArray<NSString *> *existing = WCRMomentsKeywordList();
+    textView.string = existing.count > 0 ? [existing componentsJoinedByString:@"\n"] : @"";
+    scrollView.documentView = textView;
+    alert.accessoryView = scrollView;
+    alert.window.initialFirstResponder = textView;
+
+    NSModalResponse resp = [alert runModal];
+    if (resp == NSAlertSecondButtonReturn) return;
+
+    NSArray<NSString *> *parsed = (resp == NSAlertThirdButtonReturn)
+        ? @[]
+        : WCRMomentsKeywordParseInput(textView.string);
+    WCRMomentsKeywordSetList(parsed);
+    WCRConfigStoreBumpRevision();
+    [self refreshState];
+    os_log_info(WCRLog(), "moments keyword list updated count=%{public}lu",
+                (unsigned long)parsed.count);
+}
+
 - (void)toggleMessageBlock:(NSMenuItem *)sender {
     BOOL enable = !WCRMenuItemChecked(sender);
     [self setMessageBlockEnabled:enable];
@@ -4241,6 +4581,53 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
 - (void)presentMessageBlockPicker:(id)sender {
     (void)sender;
     WCRMessageBlockPresentPicker();
+}
+
+- (void)presentMessageBlockGroupMemberPicker:(id)sender {
+    (void)sender;
+    WCRMessageBlockPresentGroupMemberPicker();
+}
+
+- (void)editMessageBlockGroupMembers:(NSMenuItem *)sender {
+    NSString *groupID = [sender.representedObject isKindOfClass:[NSString class]]
+        ? sender.representedObject : nil;
+    WCRMessageBlockPresentGroupMemberPickerForGroup(groupID);
+}
+
+- (void)unblockMessageBlockGroupMember:(NSMenuItem *)sender {
+    NSDictionary *info = [sender.representedObject isKindOfClass:[NSDictionary class]]
+        ? sender.representedObject : nil;
+    NSString *groupID = [info[@"group"] isKindOfClass:[NSString class]] ? info[@"group"] : @"";
+    NSString *member = [info[@"member"] isKindOfClass:[NSString class]] ? info[@"member"] : @"";
+    if (groupID.length == 0 || member.length == 0) return;
+    WCRMessageBlockSetGroupMemberBlocked(groupID, member, NO);
+    WCRConfigStoreBumpRevision();
+    [self refreshState];
+}
+
+- (void)clearMessageBlockGroupMembers:(id)sender {
+    (void)sender;
+    WCRMessageBlockClearGroupMembers();
+    WCRConfigStoreBumpRevision();
+    [self refreshState];
+}
+
+- (void)toggleProfileStrangerWXID:(NSMenuItem *)sender {
+    BOOL enable = !WCRMenuItemChecked(sender);
+    WCRProfileWXIDSetEnabled(enable);
+    WCRConfigStoreBumpRevision();
+    NSError *error = nil;
+    BOOL ok = [self syncProfileStrangerWXID:&error];
+    if (!ok) {
+        NSString *message = error.localizedDescription ?: @"";
+        BOOL pending = [message containsString:@"尚未加载"];
+        if (enable && !pending) {
+            WCRProfileWXIDSetEnabled(NO);
+            [self syncProfileStrangerWXID:nil];
+            [self showFailureTitle:@"无法开启非好友资料页 wxid 显示" error:error];
+        }
+    }
+    [self refreshState];
 }
 
 - (void)toggleMessageBlockAllTypes:(NSMenuItem *)sender {
@@ -4906,6 +5293,12 @@ static BOOL WCRApplyStartupMode(NSError **error) {
     [gMenuController syncMessageFold:nil];
     // 朋友圈评论复读默认关闭；开启后安装评论菜单 Hook。失败不清偏好。
     [gMenuController syncCommentRepeat:nil];
+    // 禁用朋友圈广告默认关闭；开启后过滤朋友圈时间线中的广告动态。失败不清偏好。
+    [gMenuController syncMomentsAdBlock:nil];
+    // 朋友圈关键词屏蔽默认关闭；开启后按关键词过滤朋友圈动态。失败不清偏好。
+    [gMenuController syncMomentsKeywordBlock:nil];
+    // 非好友资料页显示 wxid 默认开启；与私密好友资料页伪装共享同一个 Hook。
+    [gMenuController syncProfileStrangerWXID:nil];
     // 消息屏蔽默认关闭；开启后在新消息入库前过滤命中的会话。
     [gMenuController syncMessageBlock:nil];
     // wechat.dylib 可能晚于插件加载；映射后再补开悬浮按钮。
@@ -5083,6 +5476,7 @@ __attribute__((constructor)) static void WCRefineMacInitialize(void) {
                             usingBlock:^(NSNotification *note) {
                 (void)note;
                 WCRContactNameReloadStyle();
+                WCRMomentsKeywordReloadFromDefaults();
                 WCRAutoUpdateSetEnabled([gMenuController autoUpdateDisabled]);
                 WCRScreenCaptureSetBypassEnabled([gMenuController screenCaptureBypassEnabled]);
                 NSError *error = nil;

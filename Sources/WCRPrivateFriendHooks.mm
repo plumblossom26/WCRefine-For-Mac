@@ -5,8 +5,10 @@
 #import "WCRGroupName.h"
 #import "WCRIDSearch.h"
 #import "WCRLibcppString.h"
+#import "WCRMomentsAdBlock.h"
 #import "WCROriginalID.h"
 #import "WCRPrivateFriendStore.h"
+#import "WCRProfileWXID.h"
 #import "WCRX86Hook.h"
 
 #import <AppKit/AppKit.h>
@@ -366,9 +368,6 @@ using VoipOnRecvInviteFn = void (*)(void *self,
                                     uint32_t flag,
                                     uint32_t scene,
                                     bool isSub);
-
-using SnsBuildFeedVMsFn = WCRVec3 (*)(void *self, const void *itemSharedPtr, int scene);
-using SnsAddSingleItemFn = void (*)(void *self, const void *itemSharedPtr);
 
 using RecentSearchLoadedFn = void (*)(void *vm, const WCRVec3 *items);
 
@@ -983,8 +982,6 @@ InlineHookSlot gOpenSingleWindowHook;
 InlineHookSlot gFwdRecentIsExcludedHook;
 
 InlineHookSlot gVoipOnRecvInviteHook;
-InlineHookSlot gSnsBuildFeedVMsHook;
-InlineHookSlot gSnsAddSingleItemHook;
 InlineHookSlot gRecentSearchLoadedHook;
 
 InlineHookSlot gPickerDmLoadedThunkHook;
@@ -1012,7 +1009,6 @@ InlineHookSlot gSnsFeedBaseSetDataItemHook;
 
 InlineHookSlot gSnsLoadMessagesFromDBHook;
 InlineHookSlot gSnsBuildUnreadMsgSummaryHook;
-InlineHookSlot gProfileNotifyDataUpdatedHook;
 
 // Verified call-only WeChat C++ helpers.
 std::atomic<SessionReloadFn> gSessionReload{nullptr};
@@ -2276,25 +2272,9 @@ bool IsConcealedSnsItemSharedPtr(const void *itemSharedPtr) {
     return IsConcealedLibcppString(item + kSnsItemUsernameOffset, true);
 }
 
-WCRVec3 SnsBuildFeedVMsHook(void *self, const void *itemSharedPtr, int scene) {
-    if (WCRPrivateFriendAreHidden() && WCRPrivateFriendHideMomentsEnabled() &&
-        IsConcealedSnsItemSharedPtr(itemSharedPtr)) {
-        return {nullptr, nullptr, nullptr};
-    }
-    if (auto orig = gSnsBuildFeedVMsHook.original<SnsBuildFeedVMsFn>()) {
-        return orig(self, itemSharedPtr, scene);
-    }
-    return {nullptr, nullptr, nullptr};
-}
-
-void SnsAddSingleItemHook(void *self, const void *itemSharedPtr) {
-    if (WCRPrivateFriendAreHidden() && WCRPrivateFriendHideMomentsEnabled() &&
-        IsConcealedSnsItemSharedPtr(itemSharedPtr)) {
-        return;
-    }
-    if (auto orig = gSnsAddSingleItemHook.original<SnsAddSingleItemFn>()) {
-        orig(self, itemSharedPtr);
-    }
+BOOL ShouldHidePrivateSnsItemSharedPtr(const void *itemSharedPtr) {
+    return WCRPrivateFriendAreHidden() && WCRPrivateFriendHideMomentsEnabled() &&
+           IsConcealedSnsItemSharedPtr(itemSharedPtr);
 }
 
 // ============================================================================
@@ -3513,11 +3493,19 @@ struct ScopedProfileNonFriendDisguise {
     ScopedProfileNonFriendDisguise &operator=(const ScopedProfileNonFriendDisguise &) = delete;
 };
 
-void ProfileNotifyDataUpdatedHook(void *vm) {
-    auto orig = gProfileNotifyDataUpdatedHook.original<ProfileNotifyDataUpdatedFn>();
-    if (!orig) return;
-    ScopedProfileNonFriendDisguise disguise(vm);
-    orig(vm);
+static BOOL PFProfileDisguiseEnter(void *vm, void **stateOut) {
+    auto *disguise = new ScopedProfileNonFriendDisguise(vm);
+    if (!disguise->active) {
+        delete disguise;
+        if (stateOut) *stateOut = nullptr;
+        return NO;
+    }
+    if (stateOut) *stateOut = disguise;
+    return YES;
+}
+
+static void PFProfileDisguiseLeave(void *state) {
+    delete static_cast<ScopedProfileNonFriendDisguise *>(state);
 }
 
 // ============================================================================
@@ -3845,8 +3833,7 @@ BOOL UninstallCppHooksLocked(NSError **error) {
     uninstallOne(&gOpenSingleWindowHook);
     uninstallOne(&gFwdRecentIsExcludedHook);
     uninstallOne(&gVoipOnRecvInviteHook);
-    uninstallOne(&gSnsBuildFeedVMsHook);
-    uninstallOne(&gSnsAddSingleItemHook);
+    WCRMomentsTimelineReleasePrivateFilter();
     uninstallOne(&gRecentSearchLoadedHook);
     uninstallOne(&gPickerDmLoadedThunkHook);
     uninstallOne(&gPickerDmUpdatedThunkHook);
@@ -3867,7 +3854,8 @@ BOOL UninstallCppHooksLocked(NSError **error) {
     uninstallOne(&gSnsFeedBaseSetDataItemHook);
     uninstallOne(&gSnsLoadMessagesFromDBHook);
     uninstallOne(&gSnsBuildUnreadMsgSummaryHook);
-    uninstallOne(&gProfileNotifyDataUpdatedHook);
+    WCRProfileWXIDSetPrivateDisguiseCallbacks(nullptr, nullptr);
+    WCRProfileWXIDReleasePrivateDisguise();
 
     // Clear helper function pointers and live object pointers because hooks are removed.
     gSessionReload.store(nullptr, std::memory_order_release);
@@ -4289,16 +4277,13 @@ BOOL WCRPrivateFriendHooksInstall(const WCRPatchProfile *profile, NSError **erro
                            &gDetail.voipOnRecvInvite, "voipOnRecvInvite");
 
     // ---- Tier 1: Moments / SNS timeline filtering (P6 + P7) ----
-    TryInstallOptionalHook(&gSnsBuildFeedVMsHook, slide,
-                           p->snsBuildFeedVMsAddress, p->snsBuildFeedVMsPrologue,
-                           p->snsBuildFeedVMsHookLen,
-                           reinterpret_cast<void *>(SnsBuildFeedVMsHook),
-                           &gDetail.snsBuildFeedVMs, "snsBuildFeedVMs");
-    TryInstallOptionalHook(&gSnsAddSingleItemHook, slide,
-                           p->snsAddSingleItemAddress, p->snsAddSingleItemPrologue,
-                           p->snsAddSingleItemHookLen,
-                           reinterpret_cast<void *>(SnsAddSingleItemHook),
-                           &gDetail.snsAddSingleItem, "snsAddSingleItem");
+    // 与「禁用朋友圈广告」共用底层 inline hook，避免重复挂载同一函数入口。
+    BOOL snsBuildOk = NO;
+    BOOL snsAddOk = NO;
+    WCRMomentsTimelineAcquirePrivateFilter(profile, ShouldHidePrivateSnsItemSharedPtr,
+                                           &snsBuildOk, &snsAddOk);
+    gDetail.snsBuildFeedVMs = snsBuildOk;
+    gDetail.snsAddSingleItem = snsAddOk;
 
     // ---- Tier 1: Empty-query Recent Search dropdown filtering (P8) ----
     TryInstallOptionalHook(&gRecentSearchLoadedHook, slide,
@@ -4453,14 +4438,16 @@ BOOL WCRPrivateFriendHooksInstall(const WCRPatchProfile *profile, NSError **erro
                            reinterpret_cast<void *>(SnsBuildUnreadMsgSummaryHook),
                            &gDetail.snsBuildUnreadMsgSummary, "snsBuildUnreadMsgSummary");
 
-    // ---- Tier 1: Profile card non-friend disguise when locked ----
-    TryInstallOptionalHook(&gProfileNotifyDataUpdatedHook, slide,
-                           p->profileNotifyDataUpdatedAddress, p->profileNotifyDataUpdatedPrologue,
-                           p->profileNotifyDataUpdatedHookLen,
-                           reinterpret_cast<void *>(ProfileNotifyDataUpdatedHook),
-                           &gDetail.profileNotifyDataUpdated, "profileNotifyDataUpdated");
+    // ---- Tier 1: Profile card non-friend disguise when locked (shared with WCRProfileWXID) ----
+    WCRProfileWXIDSetPrivateDisguiseCallbacks(&PFProfileDisguiseEnter, &PFProfileDisguiseLeave);
+    NSError *profileHookErr = nil;
+    gDetail.profileNotifyDataUpdated =
+        WCRProfileWXIDAcquirePrivateDisguise(profile, &profileHookErr) ? true : false;
     if (gDetail.profileNotifyDataUpdated) {
         caps |= WCRPrivateFriendCapabilityProfileDisguise;
+    } else if (profileHookErr) {
+        os_log_error(PFLog(), "private-friend profileNotifyDataUpdated hook failed: %{public}@",
+                     profileHookErr.localizedDescription ?: @"unknown");
     }
 
     gActiveCapabilities.store(caps, std::memory_order_release);

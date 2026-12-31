@@ -37,6 +37,10 @@ void WCROriginalIDNoteSelectedUsername(const void *username);
 }
 #endif
 
+/// 最近在指定群内发言过的成员（新→旧），每项含 wxid、lastSeen。
+/// 自动跳过当前账号自己及私密好友。
+NSArray<NSDictionary<NSString *, NSString *> *> *WCROriginalIDRecentGroupSpeakers(NSString *groupID);
+
 /// 清空当前运行期的会话记录。
 void WCROriginalIDClearSessions(void);
 

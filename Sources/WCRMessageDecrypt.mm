@@ -5,6 +5,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CommonCrypto/CommonCryptor.h>
 #import <CommonCrypto/CommonHMAC.h>
+#import <CommonCrypto/CommonKeyDerivation.h>
 
 #import <cstring>
 
@@ -31,6 +32,14 @@ constexpr uint8_t kWCRKeyB[16] = {
 static NSString *const kForeignIV = @"qw28f08dmf1mklfo";
 static NSString *const kForeignKeyA = @"h2jks3lpshii86j5";
 static NSString *const kForeignKeyB = @"h6jky9loshei10j3";
+
+constexpr uint8_t kWXCENCKeySeed[32] = {
+    0x1E, 0xEF, 0x77, 0x9C, 0xC9, 0x3B, 0x05, 0xB2,
+    0x50, 0xA5, 0xFC, 0x2F, 0x64, 0xD1, 0x4D, 0x8A,
+    0xB8, 0x01, 0xF3, 0x6E, 0x14, 0xDA, 0xAC, 0x46,
+    0x7F, 0xC3, 0x38, 0x95, 0xE4, 0x0B, 0x59, 0xB0,
+};
+constexpr NSInteger kDecryptErrorWXCENCPasswordRequired = 106;
 
 static NSError *DecryptError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"WCRefineMac.MessageDecrypt"
@@ -230,6 +239,12 @@ static BOOL WCRReadInner(NSData *plain, NSString **nameOut, NSData **bodyOut) {
     return YES;
 }
 
+static BOOL IsHEICBrand(const uint8_t *brand) {
+    return memcmp(brand, "heic", 4) == 0 || memcmp(brand, "heix", 4) == 0 ||
+           memcmp(brand, "hevc", 4) == 0 || memcmp(brand, "hevx", 4) == 0 ||
+           memcmp(brand, "mif1", 4) == 0 || memcmp(brand, "msf1", 4) == 0;
+}
+
 static WCRDecryptContentKind DetectMediaKind(NSData *data) {
     if (data.length < 8) return WCRDecryptContentKindUnknown;
     const auto *bytes = static_cast<const uint8_t *>(data.bytes);
@@ -238,7 +253,12 @@ static WCRDecryptContentKind DetectMediaKind(NSData *data) {
         return WCRDecryptContentKindImage;
     }
     if (bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F') return WCRDecryptContentKindImage;
-    if (data.length >= 12 && memcmp(bytes + 4, "ftyp", 4) == 0) return WCRDecryptContentKindVideo;
+    if (data.length >= 12 && memcmp(bytes, "RIFF", 4) == 0 && memcmp(bytes + 8, "WEBP", 4) == 0) {
+        return WCRDecryptContentKindImage;
+    }
+    if (data.length >= 12 && memcmp(bytes + 4, "ftyp", 4) == 0) {
+        return IsHEICBrand(bytes + 8) ? WCRDecryptContentKindImage : WCRDecryptContentKindVideo;
+    }
     return WCRDecryptContentKindUnknown;
 }
 
@@ -248,7 +268,12 @@ static NSString *DefaultExtensionForData(NSData *data, WCRDecryptContentKind kin
         if (bytes[0] == 0xFF && bytes[1] == 0xD8) return @"jpg";
         if (bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G') return @"png";
         if (bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F') return @"gif";
-        if (data.length >= 12 && memcmp(bytes + 4, "ftyp", 4) == 0) return @"mp4";
+        if (data.length >= 12 && memcmp(bytes, "RIFF", 4) == 0 && memcmp(bytes + 8, "WEBP", 4) == 0) {
+            return @"webp";
+        }
+        if (data.length >= 12 && memcmp(bytes + 4, "ftyp", 4) == 0) {
+            return IsHEICBrand(bytes + 8) ? @"heic" : @"mp4";
+        }
     }
     switch (kind) {
         case WCRDecryptContentKindImage: return @"jpg";
@@ -409,6 +434,197 @@ static WCRDecryptResult *DecryptWCRPacketData(NSData *packet, NSError **error) {
         }
     }
     return result;
+}
+
+// --- 兼容 WXCENC01 二进制媒体加密格式（PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC-SHA256） ---
+
+static NSString *WXCENCDefaultPassphrase(void) {
+    static NSString *passphrase = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        uint8_t raw[32];
+        for (NSInteger i = 0; i < 32; i++) {
+            raw[i] = static_cast<uint8_t>(kWXCENCKeySeed[i] ^ 0xAA);
+        }
+        NSData *data = [NSData dataWithBytes:raw length:sizeof(raw)];
+        passphrase = [data base64EncodedStringWithOptions:0];
+        memset(raw, 0, sizeof(raw));
+    });
+    return passphrase;
+}
+
+static BOOL WXCENCHasHeader(NSData *data) {
+    if (data.length < 56 + 16 + 32) return NO;
+    const auto *bytes = static_cast<const uint8_t *>(data.bytes);
+    return memcmp(bytes, "WXCENC01", 8) == 0 && bytes[8] == 1 && bytes[9] >= 1 && bytes[9] <= 3;
+}
+
+static NSString *WXCENCExtensionFromMeta(NSString *meta) {
+    if (meta.length == 0) return @"";
+    NSString *s = [meta stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([s hasPrefix:@"a:"]) {
+        s = [s substringFromIndex:2];
+    }
+    while ([s hasPrefix:@"."]) {
+        s = [s substringFromIndex:1];
+    }
+    return s.lowercaseString;
+}
+
+static WCRDecryptResult *DecryptWXCENCData(NSData *mapped,
+                                           NSString * _Nullable sourcePath,
+                                           NSString * _Nullable customPassphrase,
+                                           NSError **error) {
+    if (!WXCENCHasHeader(mapped)) return nil;
+    const auto *bytes = static_cast<const uint8_t *>(mapped.bytes);
+    const NSUInteger totalLen = mapped.length;
+
+    const uint8_t mediaType = bytes[9];
+    const uint16_t metaLen = (static_cast<uint16_t>(bytes[10]) << 8) | static_cast<uint16_t>(bytes[11]);
+    const uint32_t rounds = (static_cast<uint32_t>(bytes[12]) << 24) |
+                            (static_cast<uint32_t>(bytes[13]) << 16) |
+                            (static_cast<uint32_t>(bytes[14]) << 8) |
+                            static_cast<uint32_t>(bytes[15]);
+    uint64_t plainLen = 0;
+    for (NSInteger i = 0; i < 8; i++) {
+        plainLen = (plainLen << 8) | static_cast<uint64_t>(bytes[16 + i]);
+    }
+
+    if (metaLen > 64 || rounds < 10000 || rounds > 2000000) {
+        if (error) *error = DecryptError(105, @"加密文件头参数无效。");
+        return nil;
+    }
+
+    const NSUInteger headerAndMetaLen = 56 + static_cast<NSUInteger>(metaLen);
+    if (totalLen < headerAndMetaLen + 16 + 32) {
+        if (error) *error = DecryptError(103, @"加密文件长度不完整。");
+        return nil;
+    }
+    const NSUInteger cipherLen = totalLen - headerAndMetaLen - 32;
+    if (cipherLen == 0 || (cipherLen % kCCBlockSizeAES128) != 0) {
+        if (error) *error = DecryptError(103, @"加密文件密文长度无效。");
+        return nil;
+    }
+
+    NSString *passphrase = customPassphrase.length > 0 ? customPassphrase : WXCENCDefaultPassphrase();
+    NSData *passData = [passphrase dataUsingEncoding:NSUTF8StringEncoding];
+    if (passData.length == 0) {
+        if (error) *error = DecryptError(104, @"无法生成解密密钥。");
+        return nil;
+    }
+
+    uint8_t derivedKey[64];
+    int pbkdfStatus = CCKeyDerivationPBKDF(kCCPBKDF2,
+                                           static_cast<const char *>(passData.bytes),
+                                           passData.length,
+                                           bytes + 24,
+                                           16,
+                                           kCCPRFHmacAlgSHA256,
+                                           rounds,
+                                           derivedKey,
+                                           sizeof(derivedKey));
+    if (pbkdfStatus != kCCSuccess) {
+        memset(derivedKey, 0, sizeof(derivedKey));
+        if (error) *error = DecryptError(104, @"密钥派生失败。");
+        return nil;
+    }
+
+    uint8_t mac[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256,
+           derivedKey + 32,
+           32,
+           bytes,
+           totalLen - 32,
+           mac);
+    const uint8_t *expectedMac = bytes + totalLen - 32;
+    uint8_t diff = 0;
+    for (NSInteger i = 0; i < 32; i++) {
+        diff |= static_cast<uint8_t>(mac[i] ^ expectedMac[i]);
+    }
+    if (diff != 0) {
+        memset(derivedKey, 0, sizeof(derivedKey));
+        if (error) {
+            *error = DecryptError(
+                kDecryptErrorWXCENCPasswordRequired,
+                customPassphrase.length > 0
+                    ? @"密码不正确或文件已损坏。"
+                    : @"默认密钥不匹配，该文件可能使用了自定义密码加密。");
+        }
+        return nil;
+    }
+
+    size_t capacity = cipherLen + kCCBlockSizeAES128;
+    NSMutableData *plain = [NSMutableData dataWithLength:capacity];
+    size_t moved = 0;
+    CCCryptorStatus cryptStatus = CCCrypt(kCCDecrypt,
+                                          kCCAlgorithmAES,
+                                          kCCOptionPKCS7Padding,
+                                          derivedKey,
+                                          32,
+                                          bytes + 40,
+                                          bytes + headerAndMetaLen,
+                                          cipherLen,
+                                          plain.mutableBytes,
+                                          capacity,
+                                          &moved);
+    memset(derivedKey, 0, sizeof(derivedKey));
+    if (cryptStatus != kCCSuccess || moved == 0 || static_cast<uint64_t>(moved) != plainLen) {
+        if (error) *error = DecryptError(104, @"文件解密失败或明文长度不匹配。");
+        return nil;
+    }
+    plain.length = moved;
+
+    NSString *metaStr = metaLen > 0
+        ? [[NSString alloc] initWithBytes:bytes + 56 length:metaLen encoding:NSUTF8StringEncoding]
+        : @"";
+    NSString *metaExt = WXCENCExtensionFromMeta(metaStr);
+
+    WCRDecryptContentKind kind = WCRDecryptContentKindUnknown;
+    if (mediaType == 2) {
+        kind = WCRDecryptContentKindImage;
+    } else if (mediaType == 1) {
+        kind = WCRDecryptContentKindVideo;
+    } else {
+        WCRDecryptContentKind detected = DetectMediaKind(plain);
+        kind = detected != WCRDecryptContentKindUnknown ? detected : WCRDecryptContentKindFile;
+    }
+
+    NSString *ext = metaExt.length > 0 ? metaExt : DefaultExtensionForData(plain, kind);
+    NSString *stem = sourcePath.lastPathComponent.stringByDeletingPathExtension;
+    if (stem.length == 0) {
+        stem = (kind == WCRDecryptContentKindVideo) ? @"video" :
+               (kind == WCRDecryptContentKindImage) ? @"image" : @"decrypted";
+    }
+    NSString *rawName = ext.length > 0 ? [NSString stringWithFormat:@"%@.%@", stem, ext] : stem;
+    NSString *suggestedName = NormalizeMediaFileName(rawName, kind, plain);
+
+    WCRDecryptResult *result = [[WCRDecryptResult alloc] init];
+    result.format = WCRDecryptSourceFormatForeign;
+    result.kind = kind;
+    result.sourcePath = sourcePath;
+    result.fileSize = plain.length;
+    result.suggestedFileName = suggestedName;
+    result.tempFilePath = WriteTempDecryptedFile(plain, suggestedName);
+    if (kind != WCRDecryptContentKindVideo && plain.length <= 16 * 1024 * 1024) {
+        result.data = plain;
+    }
+    return result;
+}
+
+static WCRDecryptResult *DecryptWXCENCFileAtPathWithPassword(NSString *path,
+                                                             NSString *password,
+                                                             NSError **error) {
+    if (path.length == 0 || password.length == 0) {
+        if (error) *error = DecryptError(104, @"密码为空。");
+        return nil;
+    }
+    NSError *readError = nil;
+    NSData *mapped = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:&readError];
+    if (!mapped || mapped.length < 56 + 16 + 32) {
+        if (error) *error = DecryptError(13, readError.localizedDescription ?: @"无法读取文件。");
+        return nil;
+    }
+    return DecryptWXCENCData(mapped, path, password, error);
 }
 
 // --- 兼容格式普通加密解密（AES-128-CBC 默认密钥） ---
@@ -1056,6 +1272,41 @@ static NSMutableSet<WCRDecryptPreviewController *> *WCRDecryptActiveControllers(
 
 @end
 
+static void PromptPasswordAndDecryptWXCENCFile(NSString *filePath, NSString * _Nullable promptDetail) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = @"需要密码解密";
+        alert.informativeText = promptDetail.length > 0
+            ? promptDetail
+            : @"默认密钥无法解密该文件，请输入自定义密码重试：";
+        [alert addButtonWithTitle:@"解密"];
+        [alert addButtonWithTitle:@"取消"];
+
+        NSSecureTextField *input = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+        input.placeholderString = @"输入解密密码";
+        alert.accessoryView = input;
+        [alert.window setInitialFirstResponder:input];
+        [NSApp activateIgnoringOtherApps:YES];
+
+        if ([alert runModal] != NSAlertFirstButtonReturn) return;
+        NSString *password = input.stringValue ?: @"";
+        if (password.length == 0) return;
+
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *retryError = nil;
+            WCRDecryptResult *result = DecryptWXCENCFileAtPathWithPassword(filePath, password, &retryError);
+            if (result) {
+                [WCRDecryptPreviewController presentResult:result];
+            } else if (retryError.code == kDecryptErrorWXCENCPasswordRequired) {
+                PromptPasswordAndDecryptWXCENCFile(filePath, retryError.localizedDescription);
+            } else {
+                ShowDecryptNotice(@"文件解密失败", retryError.localizedDescription ?: @"无法解密该文件。");
+            }
+        });
+    });
+}
+
 // --- Public API ---
 
 BOOL WCRMessageDecryptIsFileAppMsg(uint32_t messageType,
@@ -1189,6 +1440,17 @@ WCRDecryptResult *WCRMessageDecryptFileAtPath(NSString *path, NSError **error) {
         }
     }
 
+    // 1.5 检查是否为兼容的 WXCENC01 二进制媒体加密包
+    if (WXCENCHasHeader(mapped)) {
+        NSError *wxcError = nil;
+        WCRDecryptResult *result = DecryptWXCENCData(mapped, path, nil, &wxcError);
+        if (result) return result;
+        if (wxcError) {
+            if (error) *error = wxcError;
+            return nil;
+        }
+    }
+
     // 2. 尝试兼容格式普通加密文件（AES-128-CBC + 可选内层 Base64）
     WCRDecryptContentKind foreignKind = WCRDecryptContentKindUnknown;
     NSData *foreignMedia = nil;
@@ -1283,6 +1545,8 @@ void WCRMessageDecryptHandleChatMessage(uint32_t messageType,
             WCRDecryptResult *result = WCRMessageDecryptFileAtPath(filePath, &error);
             if (result) {
                 [WCRDecryptPreviewController presentResult:result];
+            } else if (error.code == kDecryptErrorWXCENCPasswordRequired) {
+                PromptPasswordAndDecryptWXCENCFile(filePath, error.localizedDescription);
             } else {
                 ShowDecryptNotice(@"文件解密失败", error.localizedDescription ?: @"不是受支持的普通加密文件。");
             }
@@ -1309,6 +1573,8 @@ void WCRMessageDecryptPresentOpenFilePanel(void) {
             WCRDecryptResult *result = WCRMessageDecryptFileAtPath(path, &error);
             if (result) {
                 [WCRDecryptPreviewController presentResult:result];
+            } else if (error.code == kDecryptErrorWXCENCPasswordRequired) {
+                PromptPasswordAndDecryptWXCENCFile(path, error.localizedDescription);
             } else {
                 ShowDecryptNotice(@"文件解密失败", error.localizedDescription ?: @"无法解密所选文件。");
             }

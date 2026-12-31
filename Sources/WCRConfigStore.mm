@@ -93,6 +93,28 @@ static NSDictionary *Preferences(void) {
                 }];
                 value = filtered;
             }
+        } else if ([key isEqualToString:@"WCRefineMacMessageBlockGroupMembers"]) {
+            if ([value isKindOfClass:[NSDictionary class]]) {
+                NSMutableDictionary *filtered =
+                    [NSMutableDictionary dictionaryWithCapacity:[(NSDictionary *)value count]];
+                [(NSDictionary *)value enumerateKeysAndObjectsUsingBlock:^(id k, id obj, BOOL *stop) {
+                    (void)stop;
+                    if (![k isKindOfClass:[NSString class]] ||
+                        WCRIsPrivateFriendSelected((NSString *)k) ||
+                        ![obj isKindOfClass:[NSArray class]]) {
+                        return;
+                    }
+                    NSMutableArray *members = [NSMutableArray array];
+                    for (id m in (NSArray *)obj) {
+                        if ([m isKindOfClass:[NSString class]] &&
+                            !WCRIsPrivateFriendSelected((NSString *)m)) {
+                            [members addObject:m];
+                        }
+                    }
+                    if (members.count > 0) filtered[k] = members;
+                }];
+                value = filtered;
+            }
         }
         prefs[key] = value;
     }

@@ -1507,7 +1507,8 @@ std::string MemberDisplayName(const Member &member) {
 LeaveClaim ClaimLeaveNotice(const GroupLeaveEvent &event,
                             uint64_t serverID,
                             uint64_t createTimeMs,
-                            uint32_t messageType) {
+                            uint32_t messageType,
+                            bool allowUpgrade = true) {
     struct Identity {
         std::string id;
         std::string name;
@@ -1567,7 +1568,7 @@ LeaveClaim ClaimLeaveNotice(const GroupLeaveEvent &event,
     }
     // 先到的灰字没有用户名时，后面那条带资料链的不要吞掉，名字才能点开。
     if (allSeen) {
-        if (!incomingLink) return LeaveClaim::Duplicate;
+        if (!allowUpgrade || !incomingLink) return LeaveClaim::Duplicate;
         bool priorLinked = false;
         for (const auto &person : people) {
             if (!person.id.empty() &&
@@ -1839,6 +1840,116 @@ extern "C" void WCRGroupLeaveOnMessage(const void *message) {
             }
         } catch (...) {
             // 退群事件解析失败不能影响微信消息管线。
+        }
+    }
+}
+
+NSString *WCRGroupLeaveConsumeMemberDeparture(NSString *groupID,
+                                              NSString *wxid,
+                                              NSString *displayName,
+                                              NSString *nickName,
+                                              double epoch) {
+    if (!gEnabled.load()) return nil;
+    if (![groupID isKindOfClass:[NSString class]] ||
+        ![wxid isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+
+    @autoreleasepool {
+        try {
+            std::string group = Trim(groupID.UTF8String ?: "");
+            std::string user = Trim(wxid.UTF8String ?: "");
+            if (!EndsWithChatroom(group) || user.empty() || user == group ||
+                EndsWithChatroom(user)) {
+                return nil;
+            }
+            NSString *selfID = WCROriginalIDSelfWXID();
+            if (selfID.length > 0 && selfID.UTF8String && user == selfID.UTF8String) {
+                return nil;
+            }
+
+            std::string card = displayName ? Trim(displayName.UTF8String ?: "") : "";
+            std::string nick = nickName ? Trim(nickName.UTF8String ?: "") : "";
+            if (card == user) card.clear();
+            if (nick == user) nick.clear();
+
+            NSString *whoNS = OwnedUTF8(user);
+            NSString *cardNS = card.empty() ? nil : OwnedUTF8(card);
+            NSString *nickNS = nick.empty() ? nil : OwnedUTF8(nick);
+            WCRContactNameRemember(whoNS, nil, cardNS, nickNS, nil);
+
+            // 自动样式仍以群名片优先于微信昵称，再退回联系人缓存与 wxid；
+            // 指定样式走统一名称解析。
+            std::string chosen;
+            if (WCRContactNameCurrentStyle() != WCRContactNameStyleAuto) {
+                NSString *resolved = WCRContactNameResolve(whoNS, cardNS, nickNS, nil);
+                if (resolved.length > 0 && resolved.UTF8String) {
+                    chosen = Trim(resolved.UTF8String);
+                }
+            }
+            if (chosen.empty()) {
+                if (!card.empty()) {
+                    chosen = card;
+                } else if (!nick.empty()) {
+                    chosen = nick;
+                } else {
+                    NSString *cached = WCRContactNameDisplay(whoNS);
+                    if (cached.length > 0 && cached.UTF8String) {
+                        chosen = Trim(cached.UTF8String);
+                    }
+                }
+            }
+            if (chosen.empty()) chosen = user;
+            chosen = UTF8Safe(chosen);
+            if (NormalizeLeaveName(chosen).empty()) chosen = user;
+
+            GroupLeaveEvent event;
+            event.groupID = group;
+            event.kind = "quit";
+            event.who = chosen;
+            event.whoID = user;
+            event.epoch = epoch > 0 ? epoch : [[NSDate date] timeIntervalSince1970];
+            event.timeText = FormatEpoch(event.epoch);
+            // 来自微信群成员表（ChatRoomMemberData）的真实服务端用户名；
+            // CanProfileLink 会自行滤除含 '@' 的 @openim 等账号，安全退回普通灰字。
+            event.members.push_back({user, chosen, true});
+
+            // allowUpgrade = false：合成本地消息仅在尚未出现任何可见退群提示时写入。
+            // 若原生灰字/群助手卡片已在 10 分钟窗口内提示过同一人，直接跳过。
+            LeaveClaim claim = ClaimLeaveNotice(event, 0, 0, kSystemTipType, false);
+            if (claim != LeaveClaim::Fresh) {
+                os_log_info(WCRLeaveLog(), "group leave member-diff duplicate suppressed");
+                return nil;
+            }
+
+            bool canLink = CanProfileLink(event.members[0]);
+            std::string token = "kickoutname";
+            std::string nameForTemplate = canLink ? ("$" + token + "$") : chosen;
+            std::string monitor = RenderLeaveTemplate(nameForTemplate, event.timeText,
+                                                      event.whoID, event.groupID, true);
+            if (monitor.empty() || ContainsProfileLink(monitor)) return nil;
+
+            std::string payload = monitor;
+            if (canLink) {
+                std::string built = BuildProfileSysmsg(monitor, token, event.members);
+                if (!built.empty()) payload = built;
+            }
+            payload = UTF8Safe(payload);
+            if (payload.empty()) return nil;
+
+            bool concealed = WCRConcealsPrivateFriend(OwnedUTF8(event.groupID)) ||
+                             WCRConcealsPrivateFriend(whoNS);
+            if (!concealed) {
+                std::string notice = RenderLeaveTemplate(event.who, event.timeText,
+                                                         event.whoID, event.groupID, false);
+                if (!notice.empty()) {
+                    WCRRecallNotifySendLeaveText(OwnedUTF8(notice), OwnedUTF8(event.groupID));
+                }
+            }
+
+            return OwnedUTF8(payload);
+        } catch (...) {
+            return nil;
         }
     }
 }

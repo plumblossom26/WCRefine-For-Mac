@@ -1577,6 +1577,22 @@ static BOOL WCROfficialWeChatInstalled(void) {
     }
 }
 
+- (NSArray<NSRunningApplication *> *)runningAppsAtURL:(NSURL *)appURL {
+    if (!appURL) return @[];
+    NSString *target = appURL.URLByResolvingSymlinksInPath.URLByStandardizingPath.path;
+    if (target.length == 0) return @[];
+    NSMutableArray<NSRunningApplication *> *matches = [NSMutableArray array];
+    for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+        if (app.terminated) continue;
+        NSString *runningPath = app.bundleURL
+            .URLByResolvingSymlinksInPath.URLByStandardizingPath.path;
+        if (runningPath.length > 0 && [runningPath isEqualToString:target]) {
+            [matches addObject:app];
+        }
+    }
+    return matches;
+}
+
 - (void)installEnhancedCopy:(id)sender {
     (void)sender;
     if (self.busy || !self.sourceAppURL) return;
@@ -1584,13 +1600,42 @@ static BOOL WCROfficialWeChatInstalled(void) {
     BOOL destinationExists = [[NSFileManager defaultManager]
         fileExistsAtPath:self.enhancedAppURL.path];
     if (destinationExists) {
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.alertStyle = NSAlertStyleWarning;
-        alert.messageText = @"增强版微信已存在";
-        alert.informativeText = @"重新生成会原地替换当前增强版，不会新增备份副本。";
-        [alert addButtonWithTitle:@"重新生成"];
-        [alert addButtonWithTitle:@"取消"];
-        if ([alert runModal] != NSAlertFirstButtonReturn) return;
+        NSArray<NSRunningApplication *> *runningTarget = [self runningAppsAtURL:self.enhancedAppURL];
+        if (runningTarget.count > 0) {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.alertStyle = NSAlertStyleWarning;
+            alert.messageText = @"增强版微信正在运行";
+            alert.informativeText =
+                @"直接覆盖运行中的副本会导致公众号和小程序白屏。是否先退出增强版微信，再原地重新生成？";
+            [alert addButtonWithTitle:@"退出并重新生成"];
+            [alert addButtonWithTitle:@"取消"];
+            if ([alert runModal] != NSAlertFirstButtonReturn) return;
+
+            for (NSRunningApplication *app in runningTarget) {
+                [app terminate];
+            }
+            for (NSUInteger attempt = 0; attempt < 10; ++attempt) {
+                if ([self runningAppsAtURL:self.enhancedAppURL].count == 0) break;
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.4]];
+            }
+            if ([self runningAppsAtURL:self.enhancedAppURL].count > 0) {
+                NSAlert *stillRunning = [[NSAlert alloc] init];
+                stillRunning.alertStyle = NSAlertStyleWarning;
+                stillRunning.messageText = @"增强版微信尚未退出";
+                stillRunning.informativeText = @"请先手动完全退出增强版微信（⌘Q），再重新生成。";
+                [stillRunning addButtonWithTitle:@"好"];
+                [stillRunning runModal];
+                return;
+            }
+        } else {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.alertStyle = NSAlertStyleWarning;
+            alert.messageText = @"增强版微信已存在";
+            alert.informativeText = @"重新生成会原地替换当前增强版，不会新增备份副本。";
+            [alert addButtonWithTitle:@"重新生成"];
+            [alert addButtonWithTitle:@"取消"];
+            if ([alert runModal] != NSAlertFirstButtonReturn) return;
+        }
     }
 
     self.statusField.textColor = [NSColor secondaryLabelColor];

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 NSString *const WCROriginalIDFrontDidChangeNotification =
@@ -44,9 +45,12 @@ namespace {
 //   正文 std::string 在 +0x130（WCRPatchProfiles 登记，本模块不再用它）。
 constexpr uint64_t kFromUsrOffset = 0x18;
 constexpr uint64_t kToUsrOffset = 0x30;
-[[maybe_unused]] constexpr uint64_t kActualFromOffset = 0x48;
+constexpr uint64_t kActualFromOffset = 0x48;
+constexpr uint64_t kPushTextOffset = 0x160;
 constexpr size_t kMaxSessions = 128;
 constexpr size_t kMaxValueBytes = 64;
+constexpr size_t kMaxTrackedGroups = 64;
+constexpr size_t kMaxSpeakersPerGroup = 64;
 
 struct SessionRecord {
     std::string value;
@@ -54,8 +58,15 @@ struct SessionRecord {
     time_t lastSeen;
 };
 
+struct GroupSpeakerRecord {
+    std::string wxid;
+    std::string displayName;
+    time_t lastSeen;
+};
+
 std::mutex gMutex;
 std::vector<SessionRecord> gSessions;
+std::unordered_map<std::string, std::vector<GroupSpeakerRecord>> gGroupSpeakers;
 std::string gSelfID;   // 登录目录名，或群消息里非 @chatroom 的一端
 std::string gFront;    // 当前打开的会话。不靠 lastSeen 冒充，后来的消息顶不掉它
 
@@ -181,6 +192,69 @@ void RecordSession(const std::string &value, const std::string &kind) {
     TouchSession(value, kind, true);
 }
 
+std::string ExtractPushSenderName(const void *object) {
+    const auto *slot = reinterpret_cast<const uint8_t *>(object) + kPushTextOffset;
+    if (!IsAddressRangeReadable(slot, 24)) return {};
+    WCRLibcppStringView view = WCRInspectLibcppString(slot);
+    if (!view.valid || !view.data || view.length == 0) return {};
+    size_t len = view.length > 256 ? 256 : view.length;
+    if (view.isLong && !IsAddressRangeReadable(view.data, len)) return {};
+    std::string text(view.data, len);
+    if (text.empty() || text[0] == '[' || text.find('<') != std::string::npos) return {};
+    size_t pos = text.find(':');
+    size_t fullPos = text.find("\xEF\xBC\x9A");  // 全角冒号 ：
+    if (fullPos != std::string::npos && (pos == std::string::npos || fullPos < pos)) {
+        pos = fullPos;
+    }
+    if (pos == std::string::npos || pos == 0 || pos > 96) return {};
+    std::string name = text.substr(0, pos);
+    while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) name.erase(name.begin());
+    while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.pop_back();
+    if (name.empty() || name.find('@') != std::string::npos) return {};
+    return name;
+}
+
+void RecordGroupSpeaker(const std::string &groupID,
+                        const std::string &speakerWXID,
+                        const std::string &displayName) {
+    if (groupID.empty() || speakerWXID.empty()) return;
+    std::lock_guard<std::mutex> lock(gMutex);
+    if (!gSelfID.empty() && speakerWXID == gSelfID) return;
+    auto &list = gGroupSpeakers[groupID];
+    time_t now = time(nullptr);
+    for (auto &rec : list) {
+        if (rec.wxid == speakerWXID) {
+            if (!displayName.empty()) rec.displayName = displayName;
+            rec.lastSeen = now;
+            return;
+        }
+    }
+    list.push_back({speakerWXID, displayName, now});
+    while (list.size() > kMaxSpeakersPerGroup) {
+        auto oldest = list.begin();
+        for (auto it = list.begin(); it != list.end(); ++it) {
+            if (it->lastSeen < oldest->lastSeen) oldest = it;
+        }
+        list.erase(oldest);
+    }
+    if (gGroupSpeakers.size() > kMaxTrackedGroups) {
+        auto victim = gGroupSpeakers.end();
+        time_t oldestTime = now;
+        for (auto it = gGroupSpeakers.begin(); it != gGroupSpeakers.end(); ++it) {
+            if (it->first == groupID) continue;
+            time_t latest = 0;
+            for (const auto &rec : it->second) {
+                if (rec.lastSeen > latest) latest = rec.lastSeen;
+            }
+            if (victim == gGroupSpeakers.end() || latest < oldestTime) {
+                oldestTime = latest;
+                victim = it;
+            }
+        }
+        if (victim != gGroupSpeakers.end()) gGroupSpeakers.erase(victim);
+    }
+}
+
 // 微信沙盒里 NSHomeDirectory 就是容器根。登录目录名即自己的 wxid，
 // 这样私聊不用先等一条群消息才能和自己区分开。多个账号目录则不猜。
 void EnsureSelfFromLogin(void) {
@@ -260,6 +334,16 @@ void WCRObserveMessageObject(const void *object) {
         NSString *groupSession = [NSString stringWithUTF8String:groupID.c_str()];
         if (WCRConcealsPrivateFriend(groupSession)) return;
         RecordSession(groupID, "群");
+        // 记录群内真实发言者 wxid（+0x48）及推送摘要里的展示名（+0x160），供群成员屏蔽选择器快速勾选。
+        std::string actualFrom;
+        if (ReadWrapString(object, kActualFromOffset, actualFrom) &&
+            !actualFrom.empty() && !endsWithChatroom(actualFrom)) {
+            NSString *speakerNS = [NSString stringWithUTF8String:actualFrom.c_str()];
+            if (speakerNS.length > 0 && !WCRConcealsPrivateFriend(speakerNS)) {
+                std::string pushName = ExtractPushSenderName(object);
+                RecordGroupSpeaker(groupID, actualFrom, pushName);
+            }
+        }
         // 群名依赖微信线程局部存储(TLS)里的库上下文，只在微信自己的调用栈有效。
         WCRGroupNameLearn(groupSession);
         return;
@@ -366,10 +450,54 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WCROriginalIDRecentSessions(voi
     return result;
 }
 
+NSArray<NSDictionary<NSString *, NSString *> *> *WCROriginalIDRecentGroupSpeakers(NSString *groupID) {
+    if (![groupID isKindOfClass:[NSString class]] || groupID.length == 0) return @[];
+    std::string key(groupID.UTF8String ?: "");
+    if (key.empty()) return @[];
+    std::vector<GroupSpeakerRecord> snapshot;
+    std::string selfID;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        auto it = gGroupSpeakers.find(key);
+        if (it == gGroupSpeakers.end()) return @[];
+        snapshot = it->second;
+        selfID = gSelfID;
+    }
+    std::sort(snapshot.begin(), snapshot.end(),
+              [](const GroupSpeakerRecord &a, const GroupSpeakerRecord &b) {
+                  return a.lastSeen > b.lastSeen;
+              });
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
+    NSDateFormatter *today = [[NSDateFormatter alloc] init];
+    today.dateFormat = @"HH:mm";
+    NSDateFormatter *otherDay = [[NSDateFormatter alloc] init];
+    otherDay.dateFormat = @"M/d HH:mm";
+    for (const auto &rec : snapshot) {
+        if (!selfID.empty() && rec.wxid == selfID) continue;
+        NSString *wxid = [NSString stringWithUTF8String:rec.wxid.c_str()] ?: @"";
+        if (wxid.length == 0 || WCRConcealsPrivateFriend(wxid)) continue;
+        NSDate *date = [NSDate dateWithTimeIntervalSince1970:rec.lastSeen];
+        NSString *seen = [[NSCalendar currentCalendar] isDateInToday:date]
+            ? [today stringFromDate:date]
+            : [otherDay stringFromDate:date];
+        NSString *name = rec.displayName.empty() ? @"" :
+            ([[NSString alloc] initWithBytes:rec.displayName.data()
+                                      length:rec.displayName.size()
+                                    encoding:NSUTF8StringEncoding] ?: @"");
+        [result addObject:@{
+            @"wxid": wxid,
+            @"nickName": name,
+            @"lastSeen": seen ?: @"",
+        }];
+    }
+    return result;
+}
+
 void WCROriginalIDClearSessions(void) {
     {
         std::lock_guard<std::mutex> lock(gMutex);
         gSessions.clear();
+        gGroupSpeakers.clear();
         gFront.clear();
     }
     WCRPostFrontChanged();

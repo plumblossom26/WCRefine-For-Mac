@@ -22,6 +22,8 @@ NSString *const kWCRMessageBlockEnabledDefaultsKey = @"WCRefineMacMessageBlockEn
 NSString *const kWCRMessageBlockSessionsDefaultsKey = @"WCRefineMacMessageBlockSessions";
 NSString *const kWCRMessageBlockTypesDefaultsKey = @"WCRefineMacMessageBlockTypes";
 NSString *const kWCRMessageBlockSessionTypesDefaultsKey = @"WCRefineMacMessageBlockSessionTypes";
+NSString *const kWCRMessageBlockGroupMembersDefaultsKey = @"WCRefineMacMessageBlockGroupMembers";
+NSString *const kWCRMessageBlockAllGroupsKey = @"*";
 NSString *const kWCRMessageBlockShowTipDefaultsKey = @"WCRefineMacMessageBlockShowTip";
 
 NSString *const kWCRMessageBlockTypeText = @"text";
@@ -46,6 +48,7 @@ namespace {
 constexpr uint64_t kMessageTypeOffset = 0x0C;
 constexpr uint64_t kMessageFromOffset = 0x18;
 constexpr uint64_t kMessageToOffset = 0x30;
+constexpr uint64_t kMessageActualFromOffset = 0x48;
 constexpr uint64_t kMessageContentOffset = 0x130;
 // 解析器把源记录 +0x38 指向的字符串抄到这里。只在像「昵称: 摘要」时拿来显示。
 constexpr uint64_t kMessagePushOffset = 0x160;
@@ -332,6 +335,7 @@ struct MessageParty {
 
 MessageParty IdentifySender(NSString *from,
                             NSString *to,
+                            NSString *actualFrom,
                             NSString *content,
                             NSString *push,
                             bool system) {
@@ -343,8 +347,16 @@ MessageParty IdentifySender(NSString *from,
     } else if (fromChatroom) {
         if (!system) {
             party.userName = GroupSenderPrefix(content);
+            if (party.userName.length == 0 &&
+                LooksLikeUserName(actualFrom) && !EndsWithChatroom(actualFrom)) {
+                party.userName = TrimmedString(actualFrom);
+            }
         } else if (IsPatContent(content)) {
             party.userName = PatFromUserName(content);
+            if (party.userName.length == 0 &&
+                LooksLikeUserName(actualFrom) && !EndsWithChatroom(actualFrom)) {
+                party.userName = TrimmedString(actualFrom);
+            }
         }
     }
     if (fromChatroom && party.seenName.length == 0) {
@@ -410,6 +422,7 @@ bool PatFromSelf(NSString *content, MessageParty party) {
 bool ShouldDropInbound(uint32_t type,
                        NSString *from,
                        NSString *to,
+                       NSString *actualFrom,
                        NSString *content,
                        NSString *push,
                        NSString **sessionOut,
@@ -418,20 +431,33 @@ bool ShouldDropInbound(uint32_t type,
     bool system = type == kSystemTipType || type == kSystemCommandType;
     if (system && !IsPatContent(content)) return false;
 
-    MessageParty party = IdentifySender(from, to, content, push, system);
+    MessageParty party = IdentifySender(from, to, actualFrom, content, push, system);
     NSString *selfUser = WCROriginalIDSelfWXID();
     if (SentBySelf(party.userName, selfUser) || PatFromSelf(content, party)) return false;
 
     NSString *session = WCRMessageBlockResolveSession(from, to, selfUser);
     RememberParty(session, content);
-    if (session.length == 0 || !WCRMessageBlockIsSessionBlocked(session)) return false;
+    if (session.length == 0) return false;
+
+    const bool wholeSessionBlocked = WCRMessageBlockIsSessionBlocked(session);
+    const bool globalMemberBlocked = !wholeSessionBlocked &&
+                                     party.userName.length > 0 &&
+                                     WCRMessageBlockIsGlobalMemberBlocked(party.userName);
+    const bool groupMemberBlocked = !wholeSessionBlocked && !globalMemberBlocked &&
+                                    EndsWithChatroom(session) &&
+                                    party.userName.length > 0 &&
+                                    WCRMessageBlockIsGroupMemberBlocked(session, party.userName);
+    if (!wholeSessionBlocked && !globalMemberBlocked && !groupMemberBlocked) return false;
 
     NSString *typeKey = system
         ? kWCRMessageBlockTypePat
         : WCRMessageBlockTypeKeyForMessageType(type, content);
-    if (typeKey.length == 0 || !WCRMessageBlockTypeIsSelectedForSession(session, typeKey)) {
-        return false;
-    }
+    if (typeKey.length == 0) return false;
+    const BOOL typeSelected = wholeSessionBlocked
+        ? WCRMessageBlockTypeIsSelectedForSession(session, typeKey)
+        : WCRMessageBlockTypeIsSelected(typeKey);
+    if (!typeSelected) return false;
+
     if (sessionOut) *sessionOut = session;
     if (partyOut) *partyOut = party;
     if (typeKeyOut) *typeKeyOut = typeKey;
@@ -583,6 +609,13 @@ BOOL WCRMessageBlockShouldFilterMessageObject(const void *message) {
             NSString *to = StringFromUTF8(toBytes);
             bool system = type == kSystemTipType || type == kSystemCommandType;
             bool grouped = EndsWithChatroom(from) || EndsWithChatroom(to);
+            NSString *actualFrom = nil;
+            if (grouped) {
+                std::string actualBytes;
+                if (ReadLibcppStringAt(message, kMessageActualFromOffset, actualBytes)) {
+                    actualFrom = StringFromUTF8(actualBytes);
+                }
+            }
             NSString *content = nil;
             if (system || grouped || type == 49) {
                 content = StringAt(message, gMessageContentOffset, kMaxContentBytes);
@@ -590,7 +623,8 @@ BOOL WCRMessageBlockShouldFilterMessageObject(const void *message) {
             NSString *push = (system || grouped) ? StringAt(message, gMessagePushOffset, 512) : nil;
             // 10000/10002 里只有拍一拍进入屏蔽。改写成功的提示也是 10000，
             // 正文不含拍了拍，这里会放行。不能再改已经解析好的消息。
-            return ShouldDropInbound(type, from, to, content, push, nullptr, nullptr, nullptr);
+            return ShouldDropInbound(type, from, to, actualFrom, content, push,
+                                     nullptr, nullptr, nullptr);
         } catch (...) {
             // 过滤判断失败时放行，不能把插件异常带进微信消息管线。
             return NO;
@@ -673,7 +707,8 @@ void WCRMessageBlockPrepareSource(void *source) {
             NSString *session = nil;
             MessageParty party{nil, nil};
             NSString *typeKey = nil;
-            if (!ShouldDropInbound(type, from, to, content, push, &session, &party, &typeKey)) {
+            if (!ShouldDropInbound(type, from, to, nil, content, push,
+                                   &session, &party, &typeKey)) {
                 return;
             }
             RewriteSourceAsSystemTip(source, party.userName, party.seenName, session, typeKey);
@@ -795,6 +830,148 @@ BOOL WCRMessageBlockReplaceSessions(NSArray<NSString *> *sessions) {
         [defaults setObject:types forKey:kWCRMessageBlockSessionTypesDefaultsKey];
     }
     return YES;
+}
+
+static bool ValidGroupScopeKey(NSString *value) {
+    return [value isEqualToString:kWCRMessageBlockAllGroupsKey] ||
+           (ValidSessionID(value) && EndsWithChatroom(value));
+}
+
+static bool ValidGroupMemberID(NSString *value) {
+    return ValidSessionID(value) &&
+           !EndsWithChatroom(value) &&
+           ![value isEqualToString:kWCRMessageBlockAllGroupsKey];
+}
+
+NSDictionary<NSString *, NSArray<NSString *> *> *WCRMessageBlockGroupMembersMap(void) {
+    id stored = [[NSUserDefaults standardUserDefaults]
+        objectForKey:kWCRMessageBlockGroupMembersDefaultsKey];
+    if (![stored isKindOfClass:[NSDictionary class]]) return @{};
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *result = [NSMutableDictionary dictionary];
+    __block NSUInteger total = 0;
+    [(NSDictionary *)stored enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+        if (total >= kMaxSessionIDs) {
+            *stop = YES;
+            return;
+        }
+        NSString *groupID = TrimmedString(key);
+        if (!ValidGroupScopeKey(groupID)) return;
+        if (![obj isKindOfClass:[NSArray class]]) return;
+        NSMutableArray<NSString *> *members = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (id item in (NSArray *)obj) {
+            if (total >= kMaxSessionIDs) break;
+            NSString *wxid = TrimmedString(item);
+            if (!ValidGroupMemberID(wxid) || [seen containsObject:wxid]) continue;
+            [seen addObject:wxid];
+            [members addObject:wxid];
+            total += 1;
+        }
+        if (members.count > 0) result[groupID] = members;
+    }];
+    return result;
+}
+
+static void WriteGroupMembersMap(NSDictionary<NSString *, NSArray<NSString *> *> *map) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (map.count == 0) {
+        [defaults removeObjectForKey:kWCRMessageBlockGroupMembersDefaultsKey];
+        return;
+    }
+    [defaults setObject:map forKey:kWCRMessageBlockGroupMembersDefaultsKey];
+}
+
+NSArray<NSString *> *WCRMessageBlockGroupMembersForGroup(NSString *groupID) {
+    NSString *group = TrimmedString(groupID);
+    if (!ValidGroupScopeKey(group)) return @[];
+    return WCRMessageBlockGroupMembersMap()[group] ?: @[];
+}
+
+BOOL WCRMessageBlockIsGlobalMemberBlocked(NSString *memberWXID) {
+    NSString *member = TrimmedString(memberWXID);
+    if (!ValidGroupMemberID(member)) return NO;
+    return [WCRMessageBlockGroupMembersForGroup(kWCRMessageBlockAllGroupsKey) containsObject:member];
+}
+
+BOOL WCRMessageBlockIsGroupMemberBlocked(NSString *groupID, NSString *memberWXID) {
+    NSString *group = TrimmedString(groupID);
+    NSString *member = TrimmedString(memberWXID);
+    if (!ValidGroupScopeKey(group) || !ValidGroupMemberID(member)) {
+        return NO;
+    }
+    return [WCRMessageBlockGroupMembersForGroup(group) containsObject:member];
+}
+
+NSUInteger WCRMessageBlockGroupMemberRuleCount(void) {
+    NSDictionary<NSString *, NSArray<NSString *> *> *map = WCRMessageBlockGroupMembersMap();
+    __block NSUInteger count = 0;
+    [map enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSArray<NSString *> *obj, BOOL *stop) {
+        (void)key;
+        (void)stop;
+        count += obj.count;
+    }];
+    return count;
+}
+
+BOOL WCRMessageBlockSetGroupMemberBlocked(NSString *groupID,
+                                          NSString *memberWXID,
+                                          BOOL blocked) {
+    NSString *group = TrimmedString(groupID);
+    NSString *member = TrimmedString(memberWXID);
+    if (!ValidGroupScopeKey(group) || !ValidGroupMemberID(member)) {
+        return NO;
+    }
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *map =
+        [WCRMessageBlockGroupMembersMap() mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *members = [map[group] mutableCopy] ?: [NSMutableArray array];
+    NSUInteger index = [members indexOfObject:member];
+    if (blocked) {
+        if (index != NSNotFound) return YES;
+        if (WCRMessageBlockGroupMemberRuleCount() >= kMaxSessionIDs) return NO;
+        [members addObject:member];
+        map[group] = members;
+    } else {
+        if (index == NSNotFound) return YES;
+        [members removeObjectAtIndex:index];
+        if (members.count == 0) {
+            [map removeObjectForKey:group];
+        } else {
+            map[group] = members;
+        }
+    }
+    WriteGroupMembersMap(map);
+    return YES;
+}
+
+BOOL WCRMessageBlockReplaceGroupMembersForGroup(NSString *groupID, NSArray<NSString *> *members) {
+    NSString *group = TrimmedString(groupID);
+    if (!ValidGroupScopeKey(group)) return NO;
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *map =
+        [WCRMessageBlockGroupMembersMap() mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSUInteger otherCount = 0;
+    for (NSString *key in map) {
+        if (![key isEqualToString:group]) otherCount += map[key].count;
+    }
+    NSMutableArray<NSString *> *clean = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id item in members) {
+        NSString *wxid = TrimmedString(item);
+        if (!ValidGroupMemberID(wxid) || [seen containsObject:wxid]) continue;
+        if (otherCount + clean.count >= kMaxSessionIDs) return NO;
+        [seen addObject:wxid];
+        [clean addObject:wxid];
+    }
+    if (clean.count == 0) {
+        [map removeObjectForKey:group];
+    } else {
+        map[group] = clean;
+    }
+    WriteGroupMembersMap(map);
+    return YES;
+}
+
+void WCRMessageBlockClearGroupMembers(void) {
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kWCRMessageBlockGroupMembersDefaultsKey];
 }
 
 NSArray<NSString *> *WCRMessageBlockAllTypeKeys(void) {

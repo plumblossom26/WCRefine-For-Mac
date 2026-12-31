@@ -20,9 +20,9 @@ OBJC_FLAGS := $(COMMON_FLAGS) -fobjc-arc -fblocks -std=gnu++20 -O2
 PLUGIN_SOURCES := Sources/WCRefineMac.mm Sources/WCRPatchProfiles.mm \
 	Sources/WCRRecallTip.mm Sources/WCRCodePatch.mm Sources/WCROriginalID.mm \
 	Sources/WCRVoiceForward.mm Sources/WCRVoiceAutoText.mm Sources/WCRAvatarRound.mm \
-	Sources/WCRMessageRepeat.mm Sources/WCRCommentRepeat.mm \
+	Sources/WCRMessageRepeat.mm Sources/WCRCommentRepeat.mm Sources/WCRMomentsAdBlock.mm \
 	Sources/WCRMessageBlock.mm Sources/WCRMessageBlockPicker.mm \
-	Sources/WCRMessageCapture.mm Sources/WCRGroupLeaveMonitor.mm Sources/WCRAutoReceive.mm \
+	Sources/WCRMessageCapture.mm Sources/WCRGroupLeaveMonitor.mm Sources/WCRGroupLeaveMemberHook.mm Sources/WCRAutoReceive.mm \
 	Sources/WCRRedPacketGroupFilter.mm Sources/WCRTransferGroupFilter.mm \
 	Sources/WCRFloatingID.mm Sources/WCRScreenCapture.mm \
 	Sources/WCRAutoUpdate.mm \
@@ -33,7 +33,8 @@ PLUGIN_SOURCES := Sources/WCRefineMac.mm Sources/WCRPatchProfiles.mm \
 	Sources/WCRGroupName.mm Sources/WCRIDSearch.mm Sources/WCRMessageDecrypt.mm Sources/WCREmoticonSave.mm Sources/WCRImageToEmoticon.mm \
 	Sources/WCRWindowObserverGuard.mm \
 	Sources/WCRPrivateFriendStore.mm Sources/WCRPrivateFriendImporter.mm \
-	Sources/WCRPrivateFriendHooks.mm Sources/WCRPrivateFriendUI.mm
+	Sources/WCRPrivateFriendHooks.mm Sources/WCRPrivateFriendUI.mm \
+	Sources/WCRProfileWXID.mm
 PLUGIN_SOURCES += Sources/WCRX86Hook.mm
 CLI_SOURCES := Tools/wcrefine-check.m Sources/WCRPatchProfiles.mm Sources/WCRCodePatch.mm
 APP_SOURCES := Sources/WCRefineForMacApp.mm Sources/WCRInstaller.mm \
@@ -88,7 +89,7 @@ $(PET_STAGE)/pet.js: $(PET_JS) Resources/kimi-pet/index.html
 	cp Resources/kimi-pet/index.html $(PET_STAGE)/index.html
 	cp "$(PET_JS)" $(PET_STAGE)/pet.js
 
-$(BUILD_DIR)/WCRefineMac.dylib: $(PLUGIN_SOURCES) Resources/Info.plist Sources/WCRPatchProfiles.h Sources/WCRLibcppString.h Sources/WCRX86Hook.h Sources/WCRRecallTip.h Sources/WCRCodePatch.h Sources/WCROriginalID.h Sources/WCRVoiceForward.h Sources/WCRVoiceAutoText.h Sources/WCRAvatarRound.h Sources/WCRMessageRepeat.h Sources/WCRMessageDecrypt.h Sources/WCREmoticonSave.h Sources/WCRImageToEmoticon.h Sources/WCRCommentRepeat.h Sources/WCRMessageBlock.h Sources/WCRMessageCapture.h Sources/WCRGroupLeaveMonitor.h Sources/WCRFloatingID.h Sources/WCRScreenCapture.h Sources/WCRAutoUpdate.h Sources/WCRContactName.h Sources/WCRConfigStore.h Sources/WCRContactPicker.h Sources/WCRSessionSelect.h Sources/WCRRecallNotify.h Sources/WCRMultiSelectLimit.h Sources/WCRForwardLimit.h Sources/WCRAutoMerge.h Sources/WCRMessageFold.h Sources/WCRGroupName.h Sources/WCROtherApps.h Sources/WCRIDSearch.h Sources/WCRWindowObserverGuard.h Sources/WCRPrivateFriendStore.h Sources/WCRPrivateFriendImporter.h Sources/WCRPrivateFriendHooks.h Sources/WCRPrivateFriendUI.h $(PET_STAGE)/pet.js
+$(BUILD_DIR)/WCRefineMac.dylib: $(PLUGIN_SOURCES) Resources/Info.plist Sources/WCRPatchProfiles.h Sources/WCRLibcppString.h Sources/WCRX86Hook.h Sources/WCRRecallTip.h Sources/WCRCodePatch.h Sources/WCROriginalID.h Sources/WCRVoiceForward.h Sources/WCRVoiceAutoText.h Sources/WCRAvatarRound.h Sources/WCRMessageRepeat.h Sources/WCRMessageDecrypt.h Sources/WCREmoticonSave.h Sources/WCRImageToEmoticon.h Sources/WCRCommentRepeat.h Sources/WCRMomentsAdBlock.h Sources/WCRMessageBlock.h Sources/WCRMessageCapture.h Sources/WCRGroupLeaveMonitor.h Sources/WCRGroupLeaveMemberHook.h Sources/WCRFloatingID.h Sources/WCRScreenCapture.h Sources/WCRAutoUpdate.h Sources/WCRContactName.h Sources/WCRConfigStore.h Sources/WCRContactPicker.h Sources/WCRSessionSelect.h Sources/WCRRecallNotify.h Sources/WCRMultiSelectLimit.h Sources/WCRForwardLimit.h Sources/WCRAutoMerge.h Sources/WCRMessageFold.h Sources/WCRGroupName.h Sources/WCROtherApps.h Sources/WCRIDSearch.h Sources/WCRWindowObserverGuard.h Sources/WCRPrivateFriendStore.h Sources/WCRPrivateFriendImporter.h Sources/WCRPrivateFriendHooks.h Sources/WCRPrivateFriendUI.h Sources/WCRProfileWXID.h $(PET_STAGE)/pet.js
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(OBJC_FLAGS) $(VERSION_FLAGS) -dynamiclib \
 		-install_name @rpath/WCRefineMac.dylib \

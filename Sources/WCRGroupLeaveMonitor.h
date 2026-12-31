@@ -37,6 +37,16 @@ void WCRGroupLeaveOnMessage(const void *object);
 }
 #endif
 
+/// 群成员列表差量检出退群（普通微信群别人主动退群时，服务端不下发 10000/10002，
+/// 仅通过 ModContact 更新本地群成员表）。复用与 WCRGroupLeaveOnMessage 相同的
+/// 模板渲染、蓝字资料链接、10 分钟去重、私密好友隐身门控及可选文字通知；
+/// 返回待写入本地 10000 灰字的载荷（已带防重放哨兵），未启用或重复时返回 nil。
+NSString * _Nullable WCRGroupLeaveConsumeMemberDeparture(NSString *groupID,
+                                                         NSString *wxid,
+                                                         NSString * _Nullable displayName,
+                                                         NSString * _Nullable nickName,
+                                                         double epoch);
+
 /// 聊天灰字的格式。变量：{name} 群昵称
 /// {time} 逃离时间（yyyy-MM-dd HH:mm:ss）{wxid} {group}。
 /// 这是居中的系统灰字，不是群里发出的聊天气泡。
