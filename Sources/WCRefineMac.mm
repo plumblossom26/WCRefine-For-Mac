@@ -2173,12 +2173,12 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
     self.messageFoldItem = [self persistentMenuItemWithTitle:@"禁用消息折叠"
                                                       action:@selector(toggleMessageFold:)
                                                         menu:submenu];
-    // 朋友圈类功能集中入口：友圈评论复读、禁用朋友圈广告、关键词屏蔽。
+    // 朋友圈类功能集中入口：朋友圈评论复读、禁用朋友圈广告、关键词屏蔽。
     NSMenu *momentsMenu = [[NSMenu alloc] initWithTitle:@"朋友圈类功能"];
     momentsMenu.delegate = self;
     momentsMenu.autoenablesItems = NO;
     self.momentsMenu = momentsMenu;
-    self.commentRepeatItem = [self persistentMenuItemWithTitle:@"友圈评论复读"
+    self.commentRepeatItem = [self persistentMenuItemWithTitle:@"朋友圈评论复读"
                                                         action:@selector(toggleCommentRepeat:)
                                                           menu:momentsMenu];
     self.momentsAdBlockItem = [self persistentMenuItemWithTitle:@"禁用朋友圈广告"
@@ -3520,7 +3520,7 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
         ? NSControlStateValueOn : NSControlStateValueOff;
     self.momentsParentItem.enabled = supportsCommentRepeat || supportsMomentsAdBlock || momentsAdBlockOn ||
                                      supportsMomentsKeyword || momentsKeywordOn;
-    self.momentsParentItem.toolTip = @"友圈评论复读、禁用朋友圈广告、关键词屏蔽";
+    self.momentsParentItem.toolTip = @"朋友圈评论复读、禁用朋友圈广告、关键词屏蔽";
 
     BOOL receiveSupported = WCRAutoReceiveSupportsProfile(statusProfile);
     BOOL privatePackets = receiveSupported && WCRAutoReceiveEnabledForKey(kWCRRedPacketPrivateKey);
@@ -4460,10 +4460,10 @@ static BOOL WCRMenuItemChecked(NSMenuItem *item) {
         if (enable && !pending) {
             [self setCommentRepeatEnabled:NO];
             [self syncCommentRepeat:nil];
-            [self showFailureTitle:@"无法开启友圈评论复读" error:error];
+            [self showFailureTitle:@"无法开启朋友圈评论复读" error:error];
         } else if (!enable) {
             [self setCommentRepeatEnabled:YES];
-            [self showFailureTitle:@"无法关闭友圈评论复读" error:error];
+            [self showFailureTitle:@"无法关闭朋友圈评论复读" error:error];
         }
     }
     [self refreshState];
